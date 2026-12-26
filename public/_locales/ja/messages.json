@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Tracking ID Graph - クロスサイト共通トラッキングID可視化"
+  },
+  "extShortName": {
+    "message": "Tracking ID Graph"
+  },
+  "extDescription": {
+    "message": "複数ページを閲覧した際にサイト間で共有されるトラッキングID（Cookie・ネットワーク通信・ローカルストレージ・共通ID基盤）を検出しグラフで図示します。"
+  },
+  "actionTitle": {
+    "message": "Tracking ID Graph を開く"
+  }
+}

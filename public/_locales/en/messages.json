@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Tracking ID Graph - Cross-Site Tracking ID Visualizer"
+  },
+  "extShortName": {
+    "message": "Tracking ID Graph"
+  },
+  "extDescription": {
+    "message": "Detects and visualizes tracking IDs shared across multiple browsed websites from network traffic, cookies, and web storage."
+  },
+  "actionTitle": {
+    "message": "Open Tracking ID Graph"
+  }
+}
