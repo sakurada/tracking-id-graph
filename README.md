@@ -7,7 +7,7 @@
 ## Features
 
 ### 1. Multi-Channel Tracking ID Collection
-- **Network Traffic (`webRequest`)**: Parses URL query parameters, outgoing `Cookie` headers, `Set-Cookie` response headers, and `POST` request bodies (Form / JSON).
+- **Network Traffic (`webRequest`)**: Parses URL query parameters (including double-URL-encoded & nested parameters such as Criteo `p1=e%3Dce%26m%3D%255B<hash>%255D`, Google Enhanced Conversions `tv.1~em.<hash>` / `tv.1~ph.<hash>`, Base64 JSON, and URL path hash segments), outgoing `Cookie` headers, `Set-Cookie` response headers, and `POST` request bodies (`formData`, `multipart/form-data`, JSON / NDJSON, and multi-line batch bodies).
 - **Browser Storage (`cookies` API & Content Script)**: Scans browser cookies, `document.cookie`, `localStorage`, and `sessionStorage` (performed twice after page load at 0.8s and 4s to capture asynchronously initialized ad/Prebid scripts, including nested JSON and Base64-encoded JSON payloads such as SharedID and ID5).
 - **Cross-Channel Normalization**: Normalizes wrapper formats (e.g., matching cookie `_ga=GA1.2.123456.789012` with network query `cid=123456.789012`) so the same user ID is connected across channels and sites.
 - **Non-User ID Filtering**: Automatically excludes site/property/tag identifiers such as Google Analytics `tid` (`G-XXXXXXXXXX`, `UA-XXXXXX-X`), `GTM-XXXX`, `AW-XXXX`, `ca-pub-XXXX`, `site_id`, `pixel_id`, and `api_key`.
@@ -19,15 +19,21 @@ Switch or combine detection engines directly from the UI at any time (collected 
 - **Combined Mode (OR)**: Enables both Rule-Based detection and Open Cookie Database classification simultaneously—matching IDs found by either engine while enriching labels and `Auth/Session` filtering with Open Cookie Database metadata.
 
 ### 3. Interactive Visualization (Side Panel & Full-Tab Dashboard)
-- **Site ↔ Tracking ID Bipartite Graph & Table View**: Displays visited sites on the left and tracking IDs/trackers on the right with zoom, pan, drag, auto-fit, and hover/click path highlighting.
-- **Tracker Grouping & Exclusive Inline Expansion**: Collapses multiple IDs from the same tracker into one compact node (`▸ N IDs`). Clicking a tracker expands its individual IDs inline in the graph while automatically collapsing any previously expanded tracker.
+- **3-Column Flow Graph (`Visited Sites → Tracking IDs → Destination Domains`) & Table View**: Displays visited sites on the left, tracking IDs/trackers in the center, and destination domains on the right (amber for external 3rd-party domains, gray for 1st-party storage/cookies; toggleable back to 2-column Site ↔ ID view) with zoom, pan, drag, auto-fit, and transitive hover/click path highlighting.
+- **Tracker Grouping & Exclusive Inline Expansion**: Collapses multiple IDs from the same tracker into one compact node (`▸ N IDs`). Clicking a tracker expands its individual IDs inline in the graph while automatically collapsing any previously expanded tracker. Multi-vendor hashed emails/phones are classified neutrally as `Hashed Email (HEM)` / `Hashed Phone` rather than being misattributed to a single vendor.
 - **Auth / Session Cookie Filtering**: Classifies login/session and CDN security cookies (e.g., `__Secure-3PSID`, `SID`, `__cf_bm`, and `Functional / Security` entries from Open Cookie Database) as `Auth/Session` and hides them by default.
 - **Channel-Coded Edges**:
   - Solid pink: Network traffic (shared cross-site ID)
   - Solid blue: Network traffic (single-site ID)
   - Dashed orange: Cookie (`Cookie` / `Set-Cookie` / browser cookie / `document.cookie`)
   - Dotted green: Storage (`localStorage` / `sessionStorage`)
-- **Inspector & Utilities**: Detailed site/group/ID inspector with one-click ID copy, observed URLs, target domains, toolbar badge showing the shared ID count, built-in **Demo** mode, and **JSON Export**.
+- **Email & Phone Hash Search (100% Local, Multi-Input, Multi-Standard)**: Enter one or multiple email addresses and/or phone numbers (chip input or newline/comma bulk paste) to compute hashes locally in the browser across configurable preprocessing:
+  - *Email*: lowercase/trim, uppercase, raw, Gmail dot/`+alias` canonicalization, generic `+alias` stripping, NFKC full→half width, trailing newline
+  - *Phone*: E.164 (`+81...`), country-code digits (`81...`, Meta/Yahoo format), domestic digits (`090...`), domestic hyphenated (`090-...`), no leading zero, country-code+0, raw, with configurable default country code
+  - *Algorithms*: **SHA-256 / SHA-1 / MD5 / SHA-512 / SHA-384 / SHA-224 / SHA3-256 / SHA-256(MD5) [Criteo] / SHA-256(SHA-256)** plus optional prefix/suffix salt and **HMAC-SHA256 / SHA512 / SHA1 / MD5**
+  - *Encodings*: **Hex (lower/upper), Base64, Base64 (no-pad), Base64URL, Base64(Hex), Base32, UUID format**
+  - Entered emails, phone numbers, and salts are never stored or transmitted.
+- **Inspector & Utilities**: Detailed site / group / ID / destination-domain inspector with per-destination observation breakdowns, one-click ID copy, toolbar badge showing the shared ID count, built-in **Demo** mode, and **JSON Export**.
 - **Automatic Bilingual UI**: Automatically renders in Japanese when the browser UI language is Japanese, and in English for all other languages.
 
 ## Privacy & Permissions
@@ -95,15 +101,16 @@ npm run dev       # Launch UI preview with demo data in Vite dev server
 │   │   ├── i18n.ts              # Auto EN/JA localization
 │   │   ├── trackerCatalog.ts    # Curated common-ID & tracker catalog
 │   │   ├── openCookieDb.ts      # On-demand Open Cookie Database fetcher & lookup index
+│   │   ├── emailHash.ts         # Local pure-TS email/phone hashing, preprocessing & matching
 │   │   ├── idExtractor.ts       # Extraction, normalization, non-user ID exclusion
-│   │   ├── graphBuilder.ts      # Bipartite graph builder, grouping, inline expansion & demo state
+│   │   ├── graphBuilder.ts      # 3-column graph builder, grouping, inline expansion & demo state
 │   │   └── __tests__/core.test.ts
 │   └── ui/
 │       ├── main.tsx             # Entry point (sets document lang & localized title)
-│       ├── App.tsx              # Dashboard, filters & detection engine switcher
-│       ├── GraphCanvas.tsx      # D3 interactive bipartite graph
+│       ├── App.tsx              # Dashboard, filters, hash search & detection engine switcher
+│       ├── GraphCanvas.tsx      # D3 interactive 3-column flow graph
 │       ├── TableView.tsx        # Tabular tracking ID view
-│       ├── InspectorPanel.tsx   # Site / group / ID detail inspector
+│       ├── InspectorPanel.tsx   # Site / group / ID / destination-domain detail inspector
 │       └── styles.css
 └── dist/                        # Unpacked Chrome extension build output
 ```

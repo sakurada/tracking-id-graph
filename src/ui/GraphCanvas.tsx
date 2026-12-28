@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import { formatEmailHashBadge } from '../shared/emailHash';
 import { t } from '../shared/i18n';
 import type {
   GraphData,
@@ -8,6 +9,7 @@ import type {
   GraphLink,
   GraphNode,
   GraphSiteNode,
+  GraphTargetNode,
 } from '../shared/types';
 
 interface GraphCanvasProps {
@@ -27,11 +29,13 @@ interface TooltipState {
 const SITE_CARD_W = 156;
 const SITE_CARD_H = 36;
 const ID_CARD_W = 236;
-const ID_CARD_H = 40;
+const ID_CARD_H = 44;
 const HEADER_CARD_H = 32;
 const CHILD_INDENT = 20;
 const CHILD_CARD_W = ID_CARD_W - CHILD_INDENT;
-const CHILD_CARD_H = 34;
+const CHILD_CARD_H = 36;
+const TARGET_CARD_W = 172;
+const TARGET_CARD_H = 38;
 
 function getLinkEndpointId(endpoint: string | GraphNode): string {
   return typeof endpoint === 'string' ? endpoint : endpoint.id;
@@ -51,6 +55,21 @@ function getSourceDashArray(group: GraphLink['primarySourceGroup']): string | nu
 
 function truncateText(text: string, maxChars: number): string {
   return text.length > maxChars ? text.slice(0, maxChars - 1) + '…' : text;
+}
+
+function compactHashAlgBadge(alg?: string): string {
+  switch (alg) {
+    case 'SHA-256(MD5)':
+      return '256(MD5)';
+    case 'SHA-256(SHA-256)':
+      return '2xSHA256';
+    case 'HMAC-SHA256':
+      return 'HMAC-256';
+    case 'HMAC-SHA512':
+      return 'HMAC-512';
+    default:
+      return alg ?? 'HEM';
+  }
 }
 
 export const GraphCanvas: React.FC<GraphCanvasProps> = ({
@@ -82,7 +101,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Build adjacency map (propagate expanded group children's site links to header for crisp group highlighting)
+  // Build transitive adjacency map across Site <-> ID <-> Destination Domain
   const adjacency = useMemo(() => {
     const map = new Map<string, Set<string>>();
     const addEdge = (a: string, b: string) => {
@@ -93,6 +112,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     };
 
     const childrenByHeader = new Map<string, string[]>();
+    const siteToIdLinks: GraphLink[] = [];
+    const idToTargetLinks: GraphLink[] = [];
+
     for (const link of data.links) {
       const s = getLinkEndpointId(link.source);
       const t = getLinkEndpointId(link.target);
@@ -101,6 +123,25 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         const arr = childrenByHeader.get(s) ?? [];
         arr.push(t);
         childrenByHeader.set(s, arr);
+      } else if (link.isTargetLink) {
+        idToTargetLinks.push(link);
+      } else {
+        siteToIdLinks.push(link);
+      }
+    }
+
+    // Link Site <-> Destination Domain transitively when a Site actually sends an ID to that target
+    for (const sl of siteToIdLinks) {
+      const siteId = getLinkEndpointId(sl.source);
+      const idNodeId = getLinkEndpointId(sl.target);
+      const siteTargets = new Set(sl.targetDomains.map((d) => d.toLowerCase()));
+      for (const tl of idToTargetLinks) {
+        if (getLinkEndpointId(tl.source) !== idNodeId) continue;
+        const targetNodeId = getLinkEndpointId(tl.target);
+        const td = tl.targetDomain?.toLowerCase() ?? '';
+        if (!td || siteTargets.has(td)) {
+          addEdge(siteId, targetNodeId);
+        }
       }
     }
 
@@ -161,15 +202,21 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
     const siteNodes = nodes.filter((n): n is GraphSiteNode => n.kind === 'site');
     const idNodes = nodes.filter((n): n is GraphIdNode => n.kind === 'tracking_id');
+    const targetNodes = nodes.filter((n): n is GraphTargetNode => n.kind === 'target');
+    const hasTargets = targetNodes.length > 0;
 
-    // Bipartite layout: visited sites on the left, tracking IDs/trackers on the right
-    const colGap = Math.max(340, Math.min(540, width * 0.56));
+    // 2-column (Site <-> ID) or 3-column (Site -> ID -> Destination Domain) layout
     const leftX = SITE_CARD_W / 2 + 28;
-    const rightX = leftX + colGap;
+    const colGap1 = hasTargets
+      ? Math.max(150, Math.min(260, width * 0.24))
+      : Math.max(300, Math.min(520, width * 0.54));
+    const centerX = leftX + SITE_CARD_W / 2 + colGap1 + ID_CARD_W / 2;
+    const colGap2 = Math.max(150, Math.min(260, width * 0.24));
+    const rightX = centerX + ID_CARD_W / 2 + colGap2 + TARGET_CARD_W / 2;
 
     const sortedSites = [...siteNodes].sort((a, b) => b.sharedIdCount - a.sharedIdCount);
 
-    const topPad = 40;
+    const topPad = 56;
     let cursorY = topPad;
     const idPositions: Array<{ node: GraphIdNode; y: number }> = [];
 
@@ -177,39 +224,72 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const prev = idx > 0 ? idNodes[idx - 1] : null;
       if (idx > 0) {
         if (node.parentGroupKey && prev?.isGroupHeader && prev.groupKey === node.parentGroupKey) {
-          cursorY += 39;
+          cursorY += 42;
         } else if (node.parentGroupKey && prev?.parentGroupKey === node.parentGroupKey) {
-          cursorY += 40;
+          cursorY += 44;
         } else if (prev?.parentGroupKey && !node.parentGroupKey) {
-          cursorY += 54;
+          cursorY += 58;
         } else {
-          cursorY += 50;
+          cursorY += 56;
         }
       }
       idPositions.push({ node, y: cursorY });
     });
 
     const totalIdH = idPositions.length > 0 ? idPositions[idPositions.length - 1].y - topPad : 0;
-    const siteRowStep = 52;
+    const siteRowStep = 54;
     const totalSiteH = Math.max(0, (sortedSites.length - 1) * siteRowStep);
-    const maxColH = Math.max(totalSiteH, totalIdH);
+    const targetRowStep = 50;
+    const totalTargetH = Math.max(0, (targetNodes.length - 1) * targetRowStep);
+    const maxColH = Math.max(totalSiteH, totalIdH, totalTargetH);
 
     const siteStartY = topPad + (maxColH - totalSiteH) / 2;
     const idOffsetY = (maxColH - totalIdH) / 2;
+    const targetStartY = topPad + (maxColH - totalTargetH) / 2;
 
     sortedSites.forEach((node, idx) => {
       node.x = leftX;
       node.y = siteStartY + idx * siteRowStep;
     });
     idPositions.forEach(({ node, y }) => {
-      node.x = node.parentGroupKey ? rightX + CHILD_INDENT / 2 : rightX;
+      node.x = node.parentGroupKey ? centerX + CHILD_INDENT / 2 : centerX;
       node.y = y + idOffsetY;
     });
+    targetNodes.forEach((node, idx) => {
+      node.x = rightX;
+      node.y = targetStartY + idx * targetRowStep;
+    });
+
+    // Column headers above each lane
+    const headersLayer = rootG.append('g').attr('class', 'column-headers-layer');
+    const colHeaderY = topPad - 34;
+    const colHeaders: Array<{ x: number; label: string; color: string }> = [
+      { x: leftX, label: t('colHeaderSites'), color: '#38bdf8' },
+      { x: centerX, label: t('colHeaderIds'), color: '#f43f5e' },
+    ];
+    if (hasTargets) {
+      colHeaders.push({ x: rightX, label: t('colHeaderTargets'), color: '#f59e0b' });
+    }
+    for (const h of colHeaders) {
+      headersLayer
+        .append('text')
+        .attr('x', h.x)
+        .attr('y', colHeaderY)
+        .attr('text-anchor', 'middle')
+        .attr('font-size', '10.5px')
+        .attr('font-weight', '700')
+        .attr('letter-spacing', '0.04em')
+        .attr('fill', h.color)
+        .attr('fill-opacity', 0.85)
+        .text(h.label);
+    }
 
     // Auto-fit viewport transform
     const contentMinX = leftX - SITE_CARD_W / 2 - 16;
-    const contentMaxX = rightX + ID_CARD_W / 2 + 16;
-    const contentMinY = topPad - ID_CARD_H / 2 - 16;
+    const contentMaxX = hasTargets
+      ? rightX + TARGET_CARD_W / 2 + 16
+      : centerX + ID_CARD_W / 2 + 16;
+    const contentMinY = colHeaderY - 14;
     const contentMaxY = topPad + maxColH + ID_CARD_H / 2 + 24;
     const contentW = Math.max(1, contentMaxX - contentMinX);
     const contentH = Math.max(1, contentMaxY - contentMinY);
@@ -218,7 +298,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const availH = Math.max(180, height - 64);
 
     const fitScale = Math.min(1.05, availW / contentW, availH / contentH);
-    const scale = Math.max(0.55, fitScale);
+    const scale = Math.max(hasTargets ? 0.38 : 0.55, fitScale);
     const tx = (width - contentW * scale) / 2 - contentMinX * scale;
     const ty =
       contentH * scale <= availH
@@ -522,6 +602,31 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       .attr('fill', '#94a3b8')
       .text((d) => truncateText((d as GraphIdNode).shortValue, 26));
 
+    const emailMatchedChildren = childSel.filter((d) =>
+      Boolean((d as GraphIdNode).emailHashMatches?.length)
+    );
+    emailMatchedChildren
+      .append('rect')
+      .attr('x', CHILD_CARD_W / 2 - 54)
+      .attr('y', -12)
+      .attr('width', 48)
+      .attr('height', 14)
+      .attr('rx', 7)
+      .attr('fill', 'rgba(16, 185, 129, 0.22)')
+      .attr('stroke', '#34d399')
+      .attr('stroke-width', 0.9);
+
+    emailMatchedChildren
+      .append('text')
+      .attr('x', CHILD_CARD_W / 2 - 30)
+      .attr('y', -5)
+      .attr('text-anchor', 'middle')
+      .attr('dy', '0.35em')
+      .attr('font-size', '8px')
+      .attr('font-weight', '700')
+      .attr('fill', '#a7f3d0')
+      .text((d) => compactHashAlgBadge((d as GraphIdNode).emailHashMatches?.[0]?.algorithm));
+
     // 3) Regular (collapsed group or standalone single ID) card
     const regularSel = idSelection.filter(
       (d) => !(d as GraphIdNode).isGroupHeader && !(d as GraphIdNode).parentGroupKey
@@ -568,17 +673,28 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       .attr('fill', '#f1f5f9')
       .text((d) => {
         const idn = d as GraphIdNode;
-        return truncateText(idn.label, idn.memberCount > 1 ? 18 : 26);
+        const hasRightBadge = idn.memberCount > 1 || Boolean(idn.emailHashMatches?.length);
+        return truncateText(idn.label, hasRightBadge ? 17 : 26);
       });
 
     regularSel
       .append('text')
       .attr('x', -ID_CARD_W / 2 + 36)
-      .attr('y', 11)
-      .attr('font-size', '9.5px')
+      .attr('y', 10)
+      .attr('font-size', '9px')
       .attr('font-family', 'ui-monospace, Menlo, monospace')
       .attr('fill', '#94a3b8')
-      .text((d) => truncateText((d as GraphIdNode).shortValue, 28));
+      .text((d) => {
+        const idn = d as GraphIdNode;
+        if (!hasTargets && idn.targetDomains.length > 0) {
+          const dest =
+            idn.targetDomains.length > 1
+              ? `→ ${idn.targetDomains[0]} +${idn.targetDomains.length - 1}`
+              : `→ ${idn.targetDomains[0]}`;
+          return truncateText(`${idn.shortValue} ${dest}`, 30);
+        }
+        return truncateText(idn.shortValue, 28);
+      });
 
     const groupedCards = regularSel.filter((d) => (d as GraphIdNode).memberCount > 1);
     groupedCards
@@ -602,6 +718,74 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       .attr('fill', '#f8fafc')
       .text((d) => `▸ ${(d as GraphIdNode).memberCount} IDs`);
 
+    const emailMatchedCards = regularSel.filter(
+      (d) =>
+        Boolean((d as GraphIdNode).emailHashMatches?.length) &&
+        (d as GraphIdNode).memberCount <= 1
+    );
+    emailMatchedCards
+      .append('rect')
+      .attr('x', ID_CARD_W / 2 - 58)
+      .attr('y', -14)
+      .attr('width', 52)
+      .attr('height', 15)
+      .attr('rx', 7.5)
+      .attr('fill', 'rgba(16, 185, 129, 0.22)')
+      .attr('stroke', '#34d399')
+      .attr('stroke-width', 0.9);
+
+    emailMatchedCards
+      .append('text')
+      .attr('x', ID_CARD_W / 2 - 32)
+      .attr('y', -6.5)
+      .attr('text-anchor', 'middle')
+      .attr('dy', '0.35em')
+      .attr('font-size', '8.5px')
+      .attr('font-weight', '700')
+      .attr('fill', '#a7f3d0')
+      .text((d) => compactHashAlgBadge((d as GraphIdNode).emailHashMatches?.[0]?.algorithm));
+
+    // Destination (Target) Domain nodes (Right column)
+    const targetSelection = nodeGroups.filter((d) => d.kind === 'target');
+    targetSelection
+      .append('rect')
+      .attr('class', 'target-card-rect')
+      .attr('x', -TARGET_CARD_W / 2)
+      .attr('y', -TARGET_CARD_H / 2)
+      .attr('width', TARGET_CARD_W)
+      .attr('height', TARGET_CARD_H)
+      .attr('rx', 10)
+      .attr('fill', (d) => ((d as GraphTargetNode).isThirdParty ? '#1f1722' : '#111927'))
+      .attr('stroke', (d) => ((d as GraphTargetNode).isThirdParty ? '#f59e0b' : '#64748b'))
+      .attr('stroke-width', (d) => ((d as GraphTargetNode).isThirdParty ? 1.8 : 1.3));
+
+    targetSelection
+      .append('circle')
+      .attr('cx', -TARGET_CARD_W / 2 + 13)
+      .attr('cy', 0)
+      .attr('r', 4.5)
+      .attr('fill', (d) => ((d as GraphTargetNode).isThirdParty ? '#f59e0b' : '#94a3b8'));
+
+    targetSelection
+      .append('text')
+      .attr('x', -TARGET_CARD_W / 2 + 24)
+      .attr('y', -3)
+      .attr('font-size', '10.5px')
+      .attr('font-weight', '600')
+      .attr('fill', (d) => ((d as GraphTargetNode).isThirdParty ? '#fef3c7' : '#e2e8f0'))
+      .text((d) => truncateText(d.label, 19));
+
+    targetSelection
+      .append('text')
+      .attr('x', -TARGET_CARD_W / 2 + 24)
+      .attr('y', 11)
+      .attr('font-size', '9px')
+      .attr('fill', '#94a3b8')
+      .text((d) => {
+        const tn = d as GraphTargetNode;
+        return t('targetCardSub', { sites: tn.siteCount, ids: tn.trackingIdCount });
+      });
+
     const renderPositions = () => {
       renderTreeGuides();
 
@@ -618,9 +802,19 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         ) {
           return '';
         }
-        const sx = s.x + SITE_CARD_W / 2;
+        const sourceHalfW =
+          s.kind === 'site'
+            ? SITE_CARD_W / 2
+            : s.kind === 'tracking_id' && s.parentGroupKey
+              ? CHILD_CARD_W / 2
+              : ID_CARD_W / 2;
         const targetHalfW =
-          t.kind === 'tracking_id' && t.parentGroupKey ? CHILD_CARD_W / 2 : ID_CARD_W / 2;
+          t.kind === 'target'
+            ? TARGET_CARD_W / 2
+            : t.kind === 'tracking_id' && t.parentGroupKey
+              ? CHILD_CARD_W / 2
+              : ID_CARD_W / 2;
+        const sx = s.x + sourceHalfW;
         const tx = t.x - targetHalfW;
         const midX = (sx + tx) / 2;
         return `M ${sx} ${s.y} C ${midX} ${s.y}, ${midX} ${t.y}, ${tx} ${t.y}`;
@@ -676,6 +870,11 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         g.select('rect.site-card-rect')
           .attr('stroke', isSelected ? '#ffffff' : '#38bdf8')
           .attr('stroke-width', isSelected ? 2.8 : 1.8);
+      } else if (d.kind === 'target') {
+        const tn = d as GraphTargetNode;
+        g.select('rect.target-card-rect')
+          .attr('stroke', isSelected ? '#ffffff' : tn.isThirdParty ? '#f59e0b' : '#64748b')
+          .attr('stroke-width', isSelected ? 2.8 : tn.isThirdParty ? 1.8 : 1.3);
       } else {
         const idn = d as GraphIdNode;
         g.select('rect.id-card-rect')
@@ -753,6 +952,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           <span className="chip-dot" style={{ background: '#f43f5e' }} />
           {t('legendSharedId')}
         </span>
+        {data.metrics.visibleTargets > 0 && (
+          <span className="legend-item">
+            <span className="chip-dot" style={{ background: '#f59e0b' }} />
+            {t('legendTarget')}
+          </span>
+        )}
         <span className="legend-item">
           <span className="legend-line solid-shared" />
           {t('legendNetworkShared')}
@@ -791,6 +996,19 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               </div>
             </>
           )}
+          {tooltip.node?.kind === 'target' && (
+            <>
+              <div className="tooltip-title">{tooltip.node.targetDomain}</div>
+              <div className="tooltip-meta">
+                {t('tooltipTargetMeta', {
+                  party: tooltip.node.isThirdParty ? t('targetBadge3p') : t('targetBadge1p'),
+                  sites: tooltip.node.siteCount,
+                  ids: tooltip.node.trackingIdCount,
+                  count: tooltip.node.totalObservations,
+                })}
+              </div>
+            </>
+          )}
           {tooltip.node?.kind === 'tracking_id' && (
             <>
               <div className="tooltip-title">
@@ -798,6 +1016,29 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 {tooltip.node.memberCount > 1 ? ` (${tooltip.node.memberCount} IDs)` : ''}
               </div>
               <div className="tooltip-mono">{tooltip.node.shortValue}</div>
+              {tooltip.node.emailHashMatches && tooltip.node.emailHashMatches.length > 0 && (
+                <div className="tooltip-email-match">
+                  {t('tooltipEmailMatch', {
+                    badges: tooltip.node.emailHashMatches
+                      .map((m) =>
+                        (data.emailSearch?.queries.length ?? 0) > 1
+                          ? `${m.sourceEmail} (${formatEmailHashBadge(m)})`
+                          : formatEmailHashBadge(m)
+                      )
+                      .join(', '),
+                  })}
+                </div>
+              )}
+              {tooltip.node.targetDomains.length > 0 && (
+                <div className="tooltip-target-line">
+                  {t('tooltipIdTargets', {
+                    targets: tooltip.node.targetDomains.slice(0, 4).join(', '),
+                  })}
+                  {tooltip.node.targetDomains.length > 4
+                    ? ` +${tooltip.node.targetDomains.length - 4}`
+                    : ''}
+                </div>
+              )}
               <div className="tooltip-meta">
                 {t('tooltipIdSites', { count: tooltip.node.siteCount })}
                 {tooltip.node.grouped
@@ -810,7 +1051,11 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           )}
           {tooltip.link && (
             <>
-              <div className="tooltip-title">{tooltip.link.siteDomain}</div>
+              <div className="tooltip-title">
+                {tooltip.link.isTargetLink
+                  ? `→ ${tooltip.link.targetDomain ?? tooltip.link.targetDomains[0] ?? ''}`
+                  : tooltip.link.siteDomain}
+              </div>
               <div className="tooltip-meta">
                 {t('tooltipLinkKey')} <code>{tooltip.link.keyNames.slice(0, 4).join(', ')}</code>
                 <br />

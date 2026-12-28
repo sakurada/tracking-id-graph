@@ -266,6 +266,27 @@ const GA_COOKIE_REGEX = /^GA\d\.\d\.(\d+\.\d+)$/i;
 const GA_CID_REGEX = /^\d{6,12}\.\d{9,12}$/;
 const FBP_REGEX = /^fb\.\d+\.\d+\.(\d{8,16})$/i;
 const PURE_HEX_REGEX = /^[0-9a-f]{16,128}$/i;
+const STANDARD_HASH_HEX_REGEX =
+  /^[0-9a-f]{32}$|^[0-9a-f]{40}$|^[0-9a-f]{56}$|^[0-9a-f]{64}$|^[0-9a-f]{96}$|^[0-9a-f]{128}$/i;
+const EMBEDDED_HEX_HASH_REGEX =
+  /(?<![0-9a-f])([0-9a-f]{128}|[0-9a-f]{96}|[0-9a-f]{64}|[0-9a-f]{56}|[0-9a-f]{40}|[0-9a-f]{32})(?![0-9a-f])/gi;
+const GOOGLE_ENHANCED_CONV_EM_REGEX =
+  /(?:^|~)em\.([0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{56}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})(?:~|$)/i;
+const TILDE_PAIR_REGEX = /(?:^|~)([a-z0-9_]{1,16})\.([^~]{8,240})(?=~|$)/gi;
+const BASE64_JSON_REGEX = /^(?:eyJ|W3s)[A-Za-z0-9+/_-]{10,32000}={0,2}$/;
+const URL_REFERRER_KEYS = new Set([
+  'url',
+  'href',
+  'ref',
+  'referrer',
+  'referer',
+  'dl',
+  'dr',
+  'dt',
+  'path',
+  'pathname',
+  'origin',
+]);
 const TOKEN_CHAR_REGEX = /^[A-Za-z0-9_\-.~+=/|:*]{8,240}$/;
 const EPOCH_MS_OR_SEC_REGEX = /^1[5-9]\d{8}(\d{3})?$/;
 const SEMVER_REGEX = /^v?\d{1,4}\.\d{1,4}(\.\d{1,4})?(-[a-z0-9.]+)?$/i;
@@ -299,7 +320,11 @@ export function normalizeTrackingValue(raw: string): string {
   if (gaMatch) {
     return gaMatch[1];
   }
-  if (UUID_REGEX.test(trimmed)) {
+  const googleEmMatch = trimmed.match(GOOGLE_ENHANCED_CONV_EM_REGEX);
+  if (googleEmMatch) {
+    return googleEmMatch[1].toLowerCase();
+  }
+  if (UUID_REGEX.test(trimmed) || STANDARD_HASH_HEX_REGEX.test(trimmed)) {
     return trimmed.toLowerCase();
   }
   return trimmed;
@@ -331,12 +356,21 @@ export function scoreTrackingCandidate(
   if (/^(.)\1{5,}$/.test(val)) return 0;
   if (/^\d{1,9}$/.test(val)) return 0;
 
-  const isKeyHint = TRACKING_KEY_HINTS.has(key) || /(?:^|[_-])(uid|cid|vid|guid|uuid|userid|visitorid|clientid|sharedid|pubcid|id5|tdid|fbp|fbc|ga)(?:$|[_-])/.test(key);
+  const isKeyHint =
+    TRACKING_KEY_HINTS.has(key) ||
+    /(?:^|[_-])(uid|cid|vid|guid|uuid|userid|visitorid|clientid|sharedid|pubcid|id5|tdid|fbp|fbc|ga|hem|hph|email_hash|hashed_email|em_hash|phone_hash|hashed_phone|tel_hash|hashed_tel|sha256|sha512|sha384|sha224|sha3|sha1|md5|hmac)(?:$|[_-])/.test(
+      key
+    );
+
+  // High-confidence structured IDs (UUID and cryptographic hashes bypass generic IGNORED_KEYS like t/v/q/x/y)
+  if (UUID_REGEX.test(val)) return 0.98;
+  if (STANDARD_HASH_HEX_REGEX.test(val) && shannonEntropy(val) >= 2.8) {
+    if (URL_REFERRER_KEYS.has(key)) return 0;
+    return hasKnownTracker || isKeyHint ? 0.94 : 0.84;
+  }
 
   if (IGNORED_KEYS.has(key) && !hasKnownTracker) return 0;
 
-  // High-confidence structured IDs
-  if (UUID_REGEX.test(val)) return 0.98;
   if (GA_COOKIE_REGEX.test(val) || GA_CID_REGEX.test(val)) return 0.96;
   if (FBP_REGEX.test(val)) return 0.96;
   if (PURE_HEX_REGEX.test(val) && shannonEntropy(val) >= 2.8) {
@@ -439,21 +473,237 @@ function buildCandidate(
   };
 }
 
+const PATH_HASH_HINT_SEGMENTS = new Set([
+  'e',
+  'em',
+  'hem',
+  'email',
+  'email_hash',
+  'hashed_email',
+  'uid',
+  'id',
+  'user',
+  'sync',
+  'match',
+  'hash',
+  'sha256',
+  'sha512',
+  'sha1',
+  'md5',
+]);
+
+function safeDecodeMulti(raw: string, maxPasses = 2): string {
+  let current = raw;
+  for (let i = 0; i < maxPasses; i++) {
+    if (!current.includes('%')) break;
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) break;
+      current = next;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function tryDecodeBase64Json(val: string): string | null {
+  if (!BASE64_JSON_REGEX.test(val)) return null;
+  try {
+    const std = val.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = std.length % 4 === 0 ? '' : '='.repeat(4 - (std.length % 4));
+    const decoded = atob(std + pad);
+    const trimmed = decoded.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return trimmed;
+    }
+  } catch {
+    // not valid base64
+  }
+  return null;
+}
+
+function extractEmbeddedHexHashes(
+  text: string,
+  keyName: string,
+  source: ObservationSource,
+  targetDomain: string,
+  config: DetectionConfig
+): ExtractedCandidate[] {
+  if (!text || text.length < 32 || text.length > 131_072) return [];
+  if (URL_REFERRER_KEYS.has(keyName.toLowerCase().trim())) return [];
+  if (text.includes('://')) return [];
+
+  const results: ExtractedCandidate[] = [];
+  const seen = new Set<string>();
+  EMBEDDED_HEX_HASH_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EMBEDDED_HEX_HASH_REGEX.exec(text)) !== null) {
+    const hex = match[1];
+    const lower = hex.toLowerCase();
+    if (seen.has(lower)) continue;
+    // Skip static asset filenames like `<hash>.js`
+    const after = text.slice(match.index + hex.length, match.index + hex.length + 6);
+    if (/^\.(js|css|png|jpg|jpeg|gif|svg|webp|woff2?|ico|html|php)/i.test(after)) continue;
+    if (shannonEntropy(lower) < 2.8) continue;
+
+    seen.add(lower);
+    const cand = buildCandidate(keyName || 'embedded_hash', hex, source, targetDomain, config);
+    if (cand) {
+      results.push(cand);
+      if (results.length >= 25) break;
+    }
+  }
+  return results;
+}
+
 /**
- * Recursively extracts candidate IDs from JSON strings/objects (e.g. ID5 / SharedID / Prebid payloads).
+ * Extracts tracking IDs and hashed emails from rich/encoded parameter values:
+ * - Double URL-encoded values (e.g. Criteo `p1=e%3Dce%26m%3D%255B<hash>%255D`)
+ * - JSON and Base64-encoded JSON (`eyJ...`)
+ * - Google Enhanced Conversions tilde pairs (`tv.1~em.<hash>~fn.<hash>...` even when >240 chars)
+ * - Nested query strings (`e=ce&m=[<hash>]`, `p=e=<hash>&...`)
+ * - Bracketed / comma-separated lists (`[<hash1>,<hash2>]`)
+ * - Embedded standalone cryptographic hex hashes (e.g. RTB House `pr_xxx_uid_<sha256>`)
+ */
+function extractStructuredValue(
+  keyName: string,
+  rawValue: string,
+  source: ObservationSource,
+  targetDomain: string,
+  config: DetectionConfig,
+  depth = 0
+): ExtractedCandidate[] {
+  if (!rawValue || depth > 2) return [];
+  const decoded = safeDecodeMulti(rawValue, 2).trim();
+  if (!decoded || decoded.length < 8) return [];
+
+  const out: ExtractedCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (c: ExtractedCandidate | null) => {
+    if (!c) return;
+    const sig = `${c.normalizedId}::${c.keyName}`;
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      out.push(c);
+    }
+  };
+
+  // 1. JSON or Base64-encoded JSON
+  if (decoded.startsWith('{') || decoded.startsWith('[')) {
+    const jsonCands = extractFromJsonLike(decoded, keyName, source, targetDomain, 7, config);
+    if (jsonCands.length > 0) {
+      for (const c of jsonCands) push(c);
+      return out;
+    }
+  } else {
+    const b64Json = tryDecodeBase64Json(decoded);
+    if (b64Json) {
+      const jsonCands = extractFromJsonLike(b64Json, keyName, source, targetDomain, 7, config);
+      if (jsonCands.length > 0) {
+        for (const c of jsonCands) push(c);
+        return out;
+      }
+    }
+  }
+
+  // 2. Tilde-delimited key.value pairs (e.g. Google Enhanced Conversions `tv.1~em.<hash>~fn.<hash>...`)
+  if (decoded.includes('~') && decoded.includes('.')) {
+    let tildeMatched = false;
+    TILDE_PAIR_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TILDE_PAIR_REGEX.exec(decoded)) !== null) {
+      const subKey = match[1];
+      const subVal = match[2];
+      const cand = buildCandidate(subKey, subVal, source, targetDomain, config);
+      if (cand) {
+        push(cand);
+        tildeMatched = true;
+      }
+    }
+    if (tildeMatched) {
+      return out;
+    }
+  }
+
+  // 3. Nested query strings (e.g. Criteo `e=ce&m=[<hash>]` or `e=<hash>&foo=bar`)
+  if (
+    !decoded.includes('://') &&
+    decoded.includes('=') &&
+    (decoded.includes('&') || /^[a-z0-9_[\]-]{1,24}=[^=]/i.test(decoded))
+  ) {
+    const parts = decoded.split('&');
+    let nestedMatched = false;
+    for (const part of parts) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const subKey = part.slice(0, eqIdx).trim();
+      const subVal = part.slice(eqIdx + 1).trim();
+      if (!subKey || !subVal || subVal.length < 8) continue;
+      const nested = extractStructuredValue(subKey, subVal, source, targetDomain, config, depth + 1);
+      if (nested.length > 0) {
+        for (const c of nested) push(c);
+        nestedMatched = true;
+      }
+    }
+    if (nestedMatched) {
+      return out;
+    }
+  }
+
+  // 4. Bracketed or comma-separated values (e.g. `[<hash>]`, `["<hash1>","<hash2>"]`, `<h1">,<h2">`)
+  if (
+    (decoded.startsWith('[') && decoded.endsWith(']')) ||
+    (!decoded.includes('://') && decoded.includes(',') && decoded.length <= 2048)
+  ) {
+    const inner =
+      decoded.startsWith('[') && decoded.endsWith(']') ? decoded.slice(1, -1) : decoded;
+    const items = inner.split(',');
+    let listMatched = false;
+    for (const rawItem of items) {
+      const item = rawItem.trim().replace(/^["']|["']$/g, '');
+      if (item.length < 8) continue;
+      const cand = buildCandidate(keyName, item, source, targetDomain, config);
+      if (cand) {
+        push(cand);
+        listMatched = true;
+      }
+    }
+    if (listMatched) {
+      return out;
+    }
+  }
+
+  // 5. Standard candidate extraction
+  const direct = buildCandidate(keyName, decoded, source, targetDomain, config);
+  if (direct) {
+    push(direct);
+  }
+
+  // 6. Embedded cryptographic hex hash fallback (e.g. RTB House `pr_xxx_uid_<sha256>` or long composite tokens)
+  const embedded = extractEmbeddedHexHashes(decoded, keyName, source, targetDomain, config);
+  for (const c of embedded) {
+    push(c);
+  }
+
+  return out;
+}
+
+/**
+ * Recursively extracts candidate IDs from JSON strings/objects (e.g. ID5 / SharedID / Prebid / Rakuten RAT payloads).
  */
 export function extractFromJsonLike(
   rawText: string,
   rootKey: string,
   source: ObservationSource,
   targetDomain: string,
-  maxDepth = 3,
+  maxDepth = 7,
   config: DetectionConfig = DEFAULT_EXTRACT_CONFIG
 ): ExtractedCandidate[] {
   const trimmed = rawText.trim();
   if (
     trimmed.length < 2 ||
-    trimmed.length > 64_000 ||
+    trimmed.length > 262_144 ||
     !(trimmed.startsWith('{') || trimmed.startsWith('['))
   ) {
     return [];
@@ -467,8 +717,18 @@ export function extractFromJsonLike(
   }
 
   const results: ExtractedCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (cand: ExtractedCandidate | null) => {
+    if (!cand) return;
+    const sig = `${cand.normalizedId}::${cand.keyName}`;
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      results.push(cand);
+    }
+  };
+
   const walk = (node: unknown, keyPath: string, depth: number) => {
-    if (depth > maxDepth || results.length >= 25) return;
+    if (depth > maxDepth || results.length >= 100) return;
     if (typeof node === 'string') {
       const effectiveKey = keyPath || rootKey;
       const cand = buildCandidate(effectiveKey, node, source, targetDomain, config);
@@ -480,19 +740,24 @@ export function extractFromJsonLike(
             cand.confidence = Math.max(cand.confidence, 0.9);
           }
         }
-        results.push(cand);
+        push(cand);
+      } else if (node.length >= 32 && !URL_REFERRER_KEYS.has(effectiveKey.toLowerCase())) {
+        // Handle tilde-delimited / embedded hashes inside JSON string values
+        for (const emb of extractEmbeddedHexHashes(node, effectiveKey, source, targetDomain, config)) {
+          push(emb);
+        }
       }
       return;
     }
     if (Array.isArray(node)) {
-      for (let i = 0; i < Math.min(node.length, 15); i++) {
+      for (let i = 0; i < Math.min(node.length, 50); i++) {
         walk(node[i], keyPath, depth + 1);
       }
       return;
     }
     if (node && typeof node === 'object') {
       const entries = Object.entries(node as Record<string, unknown>);
-      for (let i = 0; i < Math.min(entries.length, 40); i++) {
+      for (let i = 0; i < Math.min(entries.length, 150); i++) {
         const [k, v] = entries[i];
         const nextKey =
           k === 'id' || k === 'uid' || k === 'value' || k === 'universal_uid'
@@ -534,13 +799,23 @@ export function extractFromUrl(
 
   for (const [key, value] of parsed.searchParams.entries()) {
     if (!value) continue;
-    if (value.startsWith('{') || value.startsWith('[')) {
-      for (const nested of extractFromJsonLike(value, key, 'network_query', targetDomain, 3, config)) {
-        pushUnique(nested);
-      }
-      continue;
+    for (const cand of extractStructuredValue(key, value, 'network_query', targetDomain, config)) {
+      pushUnique(cand);
     }
-    pushUnique(buildCandidate(key, value, 'network_query', targetDomain, config));
+  }
+
+  // Also check standalone hash segments in URL paths (e.g. /hem/<sha256> or tracker /match/<md5>)
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!STANDARD_HASH_HEX_REGEX.test(seg) || shannonEntropy(seg) < 2.8) continue;
+    const prev = i > 0 ? segments[i - 1].toLowerCase() : '';
+    const isHintedPath = PATH_HASH_HINT_SEGMENTS.has(prev);
+    const domainTracker = matchTracker('', targetDomain, seg, config);
+    if (isHintedPath || domainTracker) {
+      const keyHint = isHintedPath ? prev : 'path_hash';
+      pushUnique(buildCandidate(keyHint, seg, 'network_query', targetDomain, config));
+    }
   }
 
   return candidates;
@@ -573,10 +848,19 @@ export function extractFromCookieString(
     }
 
     if (decoded.startsWith('{') || decoded.startsWith('[')) {
-      results.push(...extractFromJsonLike(decoded, key, source, targetDomain, 3, config));
+      results.push(...extractFromJsonLike(decoded, key, source, targetDomain, 7, config));
     } else {
-      const cand = buildCandidate(key, decoded, source, targetDomain, config);
-      if (cand) results.push(cand);
+      const b64Json = tryDecodeBase64Json(decoded);
+      if (b64Json) {
+        results.push(...extractFromJsonLike(b64Json, key, source, targetDomain, 7, config));
+      } else {
+        const cand = buildCandidate(key, decoded, source, targetDomain, config);
+        if (cand) {
+          results.push(cand);
+        } else {
+          results.push(...extractEmbeddedHexHashes(decoded, key, source, targetDomain, config));
+        }
+      }
     }
   }
   return results;
@@ -610,10 +894,15 @@ export function extractFromBrowserCookie(
     }
   }
   if (decoded.startsWith('{') || decoded.startsWith('[')) {
-    return extractFromJsonLike(decoded, name, 'browser_cookie', targetDomain, 3, config);
+    return extractFromJsonLike(decoded, name, 'browser_cookie', targetDomain, 7, config);
+  }
+  const b64Json = tryDecodeBase64Json(decoded);
+  if (b64Json) {
+    return extractFromJsonLike(b64Json, name, 'browser_cookie', targetDomain, 7, config);
   }
   const cand = buildCandidate(name, decoded, 'browser_cookie', targetDomain, config);
-  return cand ? [cand] : [];
+  if (cand) return [cand];
+  return extractEmbeddedHexHashes(decoded, name, 'browser_cookie', targetDomain, config);
 }
 
 /** Extract from a key/value stored in localStorage or sessionStorage */
@@ -627,27 +916,19 @@ export function extractFromStorageItem(
   if (!value) return [];
   const trimmed = value.trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    return extractFromJsonLike(trimmed, key, source, siteHostname, 3, config);
+    return extractFromJsonLike(trimmed, key, source, siteHostname, 7, config);
   }
-  if (
-    (key.toLowerCase().includes('id5') || key.toLowerCase().includes('sharedid')) &&
-    /^[A-Za-z0-9+/=]{20,2000}$/.test(trimmed)
-  ) {
-    try {
-      const decoded = atob(trimmed);
-      if (decoded.startsWith('{')) {
-        const nested = extractFromJsonLike(decoded, key, source, siteHostname, 3, config);
-        if (nested.length > 0) return nested;
-      }
-    } catch {
-      // not base64 json
-    }
+  const b64Json = tryDecodeBase64Json(trimmed);
+  if (b64Json) {
+    const nested = extractFromJsonLike(b64Json, key, source, siteHostname, 7, config);
+    if (nested.length > 0) return nested;
   }
   const cand = buildCandidate(key, trimmed, source, siteHostname, config);
-  return cand ? [cand] : [];
+  if (cand) return [cand];
+  return extractEmbeddedHexHashes(trimmed, key, source, siteHostname, config);
 }
 
-/** Extract from HTTP POST body (formData or raw JSON / urlencoded bytes) */
+/** Extract from HTTP POST body (formData, multipart/form-data, JSON, NDJSON, or urlencoded bytes) */
 export function extractFromRequestBody(
   requestBody: chrome.webRequest.WebRequestBody | null | undefined,
   targetDomain: string,
@@ -655,15 +936,21 @@ export function extractFromRequestBody(
 ): ExtractedCandidate[] {
   if (!requestBody) return [];
   const results: ExtractedCandidate[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (c: ExtractedCandidate | null) => {
+    if (!c) return;
+    const sig = `${c.normalizedId}::${c.keyName}`;
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      results.push(c);
+    }
+  };
 
   if (requestBody.formData) {
     for (const [key, values] of Object.entries(requestBody.formData)) {
       for (const value of values) {
-        if (value.startsWith('{') || value.startsWith('[')) {
-          results.push(...extractFromJsonLike(value, key, 'network_body', targetDomain, 3, config));
-        } else {
-          const cand = buildCandidate(key, value, 'network_body', targetDomain, config);
-          if (cand) results.push(cand);
+        for (const cand of extractStructuredValue(key, value, 'network_body', targetDomain, config)) {
+          pushUnique(cand);
         }
       }
     }
@@ -673,18 +960,78 @@ export function extractFromRequestBody(
     const decoder = new TextDecoder('utf-8', { fatal: false });
     let combined = '';
     for (const part of requestBody.raw) {
-      if (part.bytes && part.bytes.byteLength <= 65_536) {
+      if (part.bytes && part.bytes.byteLength <= 262_144) {
         combined += decoder.decode(part.bytes);
       }
     }
     const trimmed = combined.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      results.push(...extractFromJsonLike(trimmed, '', 'network_body', targetDomain, 3, config));
-    } else if (trimmed.includes('=') && trimmed.length < 16_000) {
-      const params = new URLSearchParams(trimmed);
-      for (const [key, val] of params.entries()) {
-        const cand = buildCandidate(key, val, 'network_body', targetDomain, config);
-        if (cand) results.push(cand);
+    if (!trimmed) return results;
+
+    // 1. multipart/form-data (e.g. Meta Pixel / sendBeacon with FormData)
+    if (trimmed.includes('Content-Disposition:') && trimmed.includes('form-data')) {
+      const mpRegex =
+        /Content-Disposition:\s*form-data;\s*name="([^"]+)"[^\r\n]*\r?\n(?:[^\r\n]*\r?\n)*?\r?\n([\s\S]*?)(?=\r?\n--|$)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = mpRegex.exec(trimmed)) !== null) {
+        const fieldName = match[1].trim();
+        const fieldValue = match[2].trim();
+        if (!fieldValue) continue;
+        for (const cand of extractStructuredValue(
+          fieldName,
+          fieldValue,
+          'network_body',
+          targetDomain,
+          config
+        )) {
+          pushUnique(cand);
+        }
+      }
+    } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      // 2. JSON or NDJSON
+      const jsonCands = extractFromJsonLike(trimmed, '', 'network_body', targetDomain, 7, config);
+      if (jsonCands.length > 0) {
+        for (const c of jsonCands) pushUnique(c);
+      } else if (trimmed.includes('\n')) {
+        for (const line of trimmed.split(/\r?\n/)) {
+          const l = line.trim();
+          if (l.startsWith('{') || l.startsWith('[')) {
+            for (const c of extractFromJsonLike(l, '', 'network_body', targetDomain, 7, config)) {
+              pushUnique(c);
+            }
+          }
+        }
+      }
+    } else if (trimmed.includes('=') && trimmed.length <= 131_072) {
+      // 3. Single-line or multi-line URL-encoded body (e.g. GA4 batch /g/collect, Rakuten RAT form)
+      const lines = trimmed.split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('{') || line.startsWith('[')) {
+          for (const c of extractFromJsonLike(line, '', 'network_body', targetDomain, 7, config)) {
+            pushUnique(c);
+          }
+          continue;
+        }
+        if (!line.includes('=')) continue;
+        const params = new URLSearchParams(line);
+        for (const [key, val] of params.entries()) {
+          if (!val) continue;
+          for (const cand of extractStructuredValue(
+            key,
+            val,
+            'network_body',
+            targetDomain,
+            config
+          )) {
+            pushUnique(cand);
+          }
+        }
+      }
+    } else {
+      // 4. Fallback: Base64-JSON or raw embedded cryptographic hex hashes
+      for (const cand of extractStructuredValue('', trimmed, 'network_body', targetDomain, config)) {
+        pushUnique(cand);
       }
     }
   }

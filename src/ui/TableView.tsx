@@ -1,4 +1,6 @@
 import React from 'react';
+import { Mail, Phone } from 'lucide-react';
+import { formatEmailHashBadge } from '../shared/emailHash';
 import { t } from '../shared/i18n';
 import { getCategoryMeta } from '../shared/trackerCatalog';
 import type { GraphData, GraphIdNode, ObservationSource } from '../shared/types';
@@ -41,7 +43,7 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const sitesByNodeId = new Map<string, string[]>();
   for (const l of data.links) {
-    if (l.isHierarchy) continue;
+    if (l.isHierarchy || l.isTargetLink) continue;
     const arr = sitesByNodeId.get(l.targetNodeId) ?? [];
     if (!arr.includes(l.siteDomain)) arr.push(l.siteDomain);
     sitesByNodeId.set(l.targetNodeId, arr);
@@ -91,6 +93,22 @@ export const TableView: React.FC<TableViewProps> = ({
                 </td>
                 <td>
                   <code className="mono-code">{node.shortValue}</code>
+                  {node.emailHashMatches && node.emailHashMatches.length > 0 && (
+                    <div className="badge-list" style={{ marginTop: 5 }}>
+                      {node.emailHashMatches.map((m) => (
+                        <span
+                          key={`${m.sourceEmail}:${m.algorithm}:${m.encoding}:${m.normalization}:${m.saltMode ?? ''}`}
+                          className="pill pill-email-match"
+                          title={`${m.sourceEmail} (${m.normalizedEmail})`}
+                        >
+                          {m.kind === 'phone' ? <Phone size={10} /> : <Mail size={10} />}
+                          {(data.emailSearch?.queries.length ?? 0) > 1
+                            ? `${m.sourceEmail} · ${formatEmailHashBadge(m)}`
+                            : formatEmailHashBadge(m)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </td>
                 <td>
                   <div style={{ marginBottom: 4 }}>
@@ -122,8 +140,34 @@ export const TableView: React.FC<TableViewProps> = ({
                     ))}
                   </div>
                 </td>
-                <td style={{ color: '#94a3b8' }}>
-                  {node.targetDomains.slice(0, 3).join(', ') || '-'}
+                <td>
+                  {node.targetDomains.length > 0 ? (
+                    <div className="badge-list">
+                      {node.targetDomains.slice(0, 6).map((td) => (
+                        <button
+                          key={td}
+                          className="pill pill-target"
+                          style={{ cursor: 'pointer' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectNode(`target:${td.toLowerCase()}`);
+                          }}
+                        >
+                          {td}
+                        </button>
+                      ))}
+                      {node.targetDomains.length > 6 && (
+                        <span
+                          className="pill pill-muted"
+                          title={node.targetDomains.slice(6).join(', ')}
+                        >
+                          +{node.targetDomains.length - 6}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span style={{ color: '#64748b' }}>-</span>
+                  )}
                 </td>
               </tr>
             );

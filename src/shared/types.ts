@@ -154,6 +154,7 @@ export interface GraphIdNode {
   sources: ObservationSource[];
   keyNames: string[];
   targetDomains: string[];
+  emailHashMatches?: EmailHashMatch[];
   color: string;
   x?: number;
   y?: number;
@@ -163,7 +164,25 @@ export interface GraphIdNode {
   fy?: number | null;
 }
 
-export type GraphNode = GraphSiteNode | GraphIdNode;
+export interface GraphTargetNode {
+  id: string;
+  kind: 'target';
+  label: string;
+  targetDomain: string;
+  siteCount: number;
+  trackingIdCount: number;
+  totalObservations: number;
+  sources: ObservationSource[];
+  isThirdParty: boolean;
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+  fx?: number | null;
+  fy?: number | null;
+}
+
+export type GraphNode = GraphSiteNode | GraphIdNode | GraphTargetNode;
 
 export interface GraphLink {
   id: string;
@@ -172,6 +191,7 @@ export interface GraphLink {
   siteDomain: string;
   trackingId: string;
   targetNodeId: string;
+  targetDomain?: string;
   sources: ObservationSource[];
   primarySourceGroup: SourceGroup;
   keyNames: string[];
@@ -179,6 +199,7 @@ export interface GraphLink {
   count: number;
   isShared: boolean;
   isHierarchy?: boolean;
+  isTargetLink?: boolean;
 }
 
 export interface GraphMetrics {
@@ -187,6 +208,7 @@ export interface GraphMetrics {
   sharedIds: number;
   visibleSites: number;
   visibleIds: number;
+  visibleTargets: number;
   visibleLinks: number;
   knownTrackers: number;
   crossSitePairs: number;
@@ -196,21 +218,128 @@ export interface GraphData {
   nodes: GraphNode[];
   links: GraphLink[];
   metrics: GraphMetrics;
+  emailSearch?: EmailSearchSummary;
 }
 
 export interface GraphFilter {
   onlyShared: boolean;
   groupByTracker: boolean;
+  showTargetDomains: boolean;
   expandedGroups: string[];
   hideAuthSession: boolean;
   minSites: number;
   searchQuery: string;
+  emailQuery: string;
+  emailHashOptions: EmailHashOptions;
   categories: TrackerCategory[];
   sourceGroups: SourceGroup[];
   maxIdNodes: number;
 }
 
 export type LayoutMode = 'bipartite' | 'table';
+
+export type EmailHashAlgorithm =
+  | 'SHA-256'
+  | 'SHA-1'
+  | 'MD5'
+  | 'SHA-512'
+  | 'SHA-384'
+  | 'SHA-224'
+  | 'SHA3-256'
+  | 'SHA-256(MD5)'
+  | 'SHA-256(SHA-256)'
+  | 'HMAC-SHA256'
+  | 'HMAC-SHA512'
+  | 'HMAC-SHA1'
+  | 'HMAC-MD5';
+
+export type EmailHashEncoding =
+  | 'hex_lower'
+  | 'hex_upper'
+  | 'base64'
+  | 'base64_nopad'
+  | 'base64url'
+  | 'base64_of_hex'
+  | 'base32'
+  | 'uuid';
+
+export type EmailNormalization =
+  | 'standard'
+  | 'uppercase'
+  | 'raw'
+  | 'gmail_canonical'
+  | 'gmail_no_dots'
+  | 'strip_plus_alias'
+  | 'nfkc'
+  | 'trailing_newline';
+
+export type PhoneNormalization =
+  | 'e164'
+  | 'e164_digits'
+  | 'domestic_digits'
+  | 'domestic_hyphen'
+  | 'domestic_no_zero'
+  | 'e164_with_zero'
+  | 'phone_raw'
+  | 'trailing_newline';
+
+export type IdentifierNormalization = EmailNormalization | PhoneNormalization;
+export type IdentifierKind = 'email' | 'phone';
+
+export type EmailSaltMode = 'prefix' | 'suffix' | 'hmac';
+
+export interface EmailHashOptions {
+  normalizations: EmailNormalization[];
+  phoneNormalizations?: PhoneNormalization[];
+  defaultCountryCode?: string;
+  algorithms: EmailHashAlgorithm[];
+  encodings: EmailHashEncoding[];
+  salt: string;
+  saltModes: EmailSaltMode[];
+}
+
+export interface EmailHashDigest {
+  kind: IdentifierKind;
+  sourceEmail: string;
+  algorithm: EmailHashAlgorithm;
+  encoding: EmailHashEncoding;
+  normalization: IdentifierNormalization;
+  saltMode?: EmailSaltMode;
+  normalizedEmail: string;
+  digest: string;
+}
+
+export interface EmailHashMatch {
+  kind: IdentifierKind;
+  sourceEmail: string;
+  algorithm: EmailHashAlgorithm;
+  encoding: EmailHashEncoding;
+  normalization: IdentifierNormalization;
+  saltMode?: EmailSaltMode;
+  normalizedEmail: string;
+  digest: string;
+}
+
+export interface EmailPerAddressSummary {
+  email: string;
+  kind: IdentifierKind;
+  matchedTotalIds: number;
+  matchedSharedIds: number;
+  matchedSingleSiteIds: number;
+}
+
+export interface EmailSearchSummary {
+  query: string;
+  queries: string[];
+  perEmail: EmailPerAddressSummary[];
+  source: 'email_input' | 'search_box';
+  options: EmailHashOptions;
+  digests: EmailHashDigest[];
+  matchedTotalIds: number;
+  matchedSharedIds: number;
+  matchedSingleSiteIds: number;
+  matchedById: Record<string, EmailHashMatch[]>;
+}
 
 /** Messages exchanged between content script, UI, and background worker */
 export type RuntimeMessage =

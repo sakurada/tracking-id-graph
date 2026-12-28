@@ -1,15 +1,31 @@
+import {
+  bytesToBase64,
+  classifyIdentifierKind,
+  computeMultiEmailHashes,
+  createEmailHashMatcher,
+  DEFAULT_EMAIL_HASH_OPTIONS,
+  md5Hex,
+  parseEmailQueries,
+  sha256Bytes,
+  sha256Hex,
+  sha256OfMd5Hex,
+} from './emailHash';
 import { t } from './i18n';
-import { isNonUserIdentifier } from './idExtractor';
+import { extractSiteDomain, isNonUserIdentifier } from './idExtractor';
 import { CATEGORY_META, getTrackerById, lookupOpenCookieDb, matchTracker } from './trackerCatalog';
 import {
   sourceToGroup,
   type DetectionConfig,
+  type EmailHashMatch,
+  type EmailPerAddressSummary,
+  type EmailSearchSummary,
   type ExtractedCandidate,
   type GraphData,
   type GraphFilter,
   type GraphIdNode,
   type GraphLink,
   type GraphSiteNode,
+  type GraphTargetNode,
   type Observation,
   type ObservationSource,
   type OpenCookieDbMeta,
@@ -35,10 +51,21 @@ export const DEFAULT_OPEN_COOKIE_DB_META: OpenCookieDbMeta = {
 export const DEFAULT_FILTER: GraphFilter = {
   onlyShared: true,
   groupByTracker: true,
+  showTargetDomains: true,
   expandedGroups: [],
   hideAuthSession: true,
   minSites: 2,
   searchQuery: '',
+  emailQuery: '',
+  emailHashOptions: {
+    normalizations: [...DEFAULT_EMAIL_HASH_OPTIONS.normalizations],
+    phoneNormalizations: [...(DEFAULT_EMAIL_HASH_OPTIONS.phoneNormalizations ?? [])],
+    defaultCountryCode: DEFAULT_EMAIL_HASH_OPTIONS.defaultCountryCode ?? '81',
+    algorithms: [...DEFAULT_EMAIL_HASH_OPTIONS.algorithms],
+    encodings: [...DEFAULT_EMAIL_HASH_OPTIONS.encodings],
+    salt: '',
+    saltModes: [...DEFAULT_EMAIL_HASH_OPTIONS.saltModes],
+  },
   categories: ['common_id', 'adtech', 'analytics', 'social', 'auth_session', 'unknown_shared'],
   sourceGroups: ['network', 'cookie', 'storage'],
   maxIdNodes: 80,
@@ -65,7 +92,84 @@ export function shortenId(val: string, maxLen = 16): string {
 
 const MAX_PAGES_PER_SITE = 30;
 const MAX_OBSERVATIONS_PER_ID = 40;
-const MAX_TRACKING_IDS = 1200;
+export const MAX_TRACKING_IDS = 4000;
+const EVICTION_BATCH_SIZE = 200;
+
+const PROTECTED_HASH_PATTERNS: RegExp[] = [
+  /^[0-9a-f]{32}$/i,
+  /^[0-9a-f]{40}$/i,
+  /^[0-9a-f]{56}$/i,
+  /^[0-9a-f]{64}$/i,
+  /^[0-9a-f]{96}$/i,
+  /^[0-9a-f]{128}$/i,
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  /^[A-Za-z0-9+/_-]{22}={0,2}$/,
+  /^[A-Za-z0-9+/_-]{27}={0,1}$/,
+  /^[A-Za-z0-9+/_-]{38}={0,2}$/,
+  /^[A-Za-z0-9+/_-]{43}={0,1}$/,
+  /^[A-Za-z0-9+/_-]{64}$/,
+  /^[A-Za-z0-9+/_-]{86}={0,2}$/,
+  /^[A-Z2-7]{26,104}={0,6}$/i,
+];
+
+const EMAIL_HASH_KEY_PATTERN =
+  /(?:^|[_.\-\[])(em|hem|email|mail)(?:$|[_.\-\]])/i;
+
+const PHONE_HASH_KEY_PATTERN =
+  /(?:^|[_.\-\[])(ph|hph|phone|tel)(?:$|[_.\-\]])/i;
+
+const HASH_ALGO_KEY_PATTERN =
+  /(?:^|[_.\-\[])(sha256|sha512|sha384|sha224|sha3|sha1|md5|hmac)(?:$|[_.\-\]])/i;
+
+function hasEmailHashKeyHint(keys: string[]): boolean {
+  return keys.some((k) => EMAIL_HASH_KEY_PATTERN.test(k));
+}
+
+function hasPhoneHashKeyHint(keys: string[]): boolean {
+  return keys.some((k) => PHONE_HASH_KEY_PATTERN.test(k));
+}
+
+function isHashShapedRecord(rec: TrackingIdRecord): boolean {
+  if (PROTECTED_HASH_PATTERNS.some((re) => re.test(rec.id) || re.test(rec.displayValue))) {
+    return true;
+  }
+  for (const s of Object.values(rec.sites)) {
+    if (
+      s.keyNames.some(
+        (k) =>
+          EMAIL_HASH_KEY_PATTERN.test(k) ||
+          PHONE_HASH_KEY_PATTERN.test(k) ||
+          HASH_ALGO_KEY_PATTERN.test(k)
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Eviction priority tier (lower = evicted first):
+ * 0: Single-site unknown non-hash ephemeral tokens
+ * 1: Single-site auth/session cookies
+ * 2: Single-site known tracker non-hash IDs
+ * 3: Single-site common_id / hashed_email / cryptographic-hash-shaped IDs (protected)
+ * 4: Cross-site shared IDs (2+ sites; never evicted while any single-site ID exists)
+ */
+function getEvictionTier(rec: TrackingIdRecord): number {
+  const siteCount = Object.keys(rec.sites).length;
+  if (siteCount >= 2) return 4;
+  if (
+    rec.tracker?.id === 'hashed_email' ||
+    rec.category === 'common_id' ||
+    isHashShapedRecord(rec)
+  ) {
+    return 3;
+  }
+  if (rec.category === 'auth_session') return 1;
+  if (rec.tracker !== null) return 2;
+  return 0;
+}
 
 export function recordSiteVisit(
   state: StoreState,
@@ -119,7 +223,7 @@ export function ingestCandidate(
   if (!record) {
     const keys = Object.keys(state.trackingIds);
     if (keys.length >= MAX_TRACKING_IDS) {
-      evictOldestSingleSiteId(state);
+      compactStateForStorage(state, MAX_TRACKING_IDS - EVICTION_BATCH_SIZE);
     }
 
     const category: TrackerCategory = candidate.tracker?.category ?? 'unknown_shared';
@@ -220,20 +324,33 @@ export function ingestCandidate(
   return true;
 }
 
-function evictOldestSingleSiteId(state: StoreState): void {
-  let oldestKey: string | null = null;
-  let oldestTs = Infinity;
+/**
+ * Compacts lowest-priority single-site IDs down to `targetMaxIds` in O(N log N),
+ * preserving cross-site shared IDs (tier 4) and cryptographic-hash / hashed-email IDs (tier 3).
+ */
+export function compactStateForStorage(state: StoreState, targetMaxIds: number): number {
+  const entries = Object.entries(state.trackingIds);
+  const excess = entries.length - targetMaxIds;
+  if (excess <= 0) return 0;
 
-  for (const [k, rec] of Object.entries(state.trackingIds)) {
-    const siteCount = Object.keys(rec.sites).length;
-    if (siteCount <= 1 && rec.lastSeen < oldestTs) {
-      oldestTs = rec.lastSeen;
-      oldestKey = k;
-    }
+  const candidates: Array<{ key: string; tier: number; lastSeen: number }> = [];
+  for (const [key, rec] of entries) {
+    const tier = getEvictionTier(rec);
+    // Never evict cross-site shared IDs (tier 4) during compaction
+    if (tier >= 4) continue;
+    candidates.push({ key, tier, lastSeen: rec.lastSeen });
   }
-  if (oldestKey) {
-    delete state.trackingIds[oldestKey];
+
+  candidates.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    return a.lastSeen - b.lastSeen;
+  });
+
+  const toRemove = Math.min(excess, candidates.length);
+  for (let i = 0; i < toRemove; i++) {
+    delete state.trackingIds[candidates[i].key];
   }
+  return toRemove;
 }
 
 function pickPrimarySourceGroup(sources: ObservationSource[]): SourceGroup {
@@ -255,25 +372,28 @@ export function resolveEffectiveClassification(
 } {
   const sites = Object.values(rec.sites);
   const allKeys = Array.from(new Set(sites.flatMap((s) => s.keyNames)));
-  const allTargets = Array.from(new Set(sites.flatMap((s) => s.targetDomains)));
 
   let ocdMatch: TrackerInfo | null = null;
+  let ocdAuthMatch: TrackerInfo | null = null;
   if (config.useOpenCookieDb) {
     for (const key of allKeys) {
       const hit = lookupOpenCookieDb(key);
-      if (hit) {
+      if (!hit) continue;
+      if (hit.category === 'auth_session') {
+        if (!ocdAuthMatch) ocdAuthMatch = hit;
+      } else if (!ocdMatch) {
         ocdMatch = hit;
-        if (hit.category === 'auth_session') break;
       }
     }
   }
+  const effectiveOcdMatch = ocdMatch ?? ocdAuthMatch;
 
   // Open Cookie Database ONLY mode
   if (config.useOpenCookieDb && !config.useRuleBased) {
-    if (ocdMatch) {
+    if (effectiveOcdMatch) {
       return {
-        tracker: ocdMatch,
-        category: ocdMatch.category,
+        tracker: effectiveOcdMatch,
+        category: effectiveOcdMatch.category,
         matchedOpenCookieDb: true,
       };
     }
@@ -284,26 +404,133 @@ export function resolveEffectiveClassification(
     };
   }
 
-  let bestMatch: TrackerInfo | null = null;
-  for (const key of allKeys) {
-    const matched = matchTracker(key, allTargets[0] ?? '', rec.displayValue, config);
-    if (matched?.category === 'auth_session') {
-      return {
-        tracker: matched,
-        category: 'auth_session',
-        matchedOpenCookieDb: Boolean(ocdMatch),
-      };
+  // Evaluate each actual (keyName, targetDomain) pair from observations so one vendor
+  // (e.g. Meta Pixel) does not hijack an ID that is actually shared across multiple vendors.
+  const pairs: Array<{ key: string; target: string; siteDomain: string }> = [];
+  const pairSeen = new Set<string>();
+  const addPair = (key: string, target: string, siteDomain: string) => {
+    const sig = `${key.toLowerCase()}::${target.toLowerCase()}::${siteDomain}`;
+    if (pairSeen.has(sig)) return;
+    pairSeen.add(sig);
+    pairs.push({ key, target, siteDomain });
+  };
+
+  if (rec.observations.length > 0) {
+    for (const obs of rec.observations) {
+      addPair(obs.keyName, obs.targetDomain, obs.siteDomain);
     }
-    if (matched && !bestMatch) {
-      bestMatch = matched;
+  } else {
+    for (const s of sites) {
+      const targets = s.targetDomains.length > 0 ? s.targetDomains : [''];
+      const keys = s.keyNames.length > 0 ? s.keyNames : [''];
+      for (const k of keys) {
+        for (const td of targets) {
+          addPair(k, td, s.siteDomain);
+        }
+      }
     }
   }
 
-  if (bestMatch) {
+  const matchedTrackersById = new Map<string, TrackerInfo>();
+  const thirdPartyTargetSites = new Set<string>();
+  let authSessionMatch: TrackerInfo | null = null;
+
+  for (const { key, target, siteDomain } of pairs) {
+    if (target) {
+      const targetSite = extractSiteDomain(target);
+      if (targetSite && targetSite !== siteDomain) {
+        thirdPartyTargetSites.add(targetSite);
+      }
+    }
+    const matched = matchTracker(key, target, rec.displayValue, config);
+    if (!matched) continue;
+    if (matched.category === 'auth_session') {
+      if (!authSessionMatch) authSessionMatch = matched;
+      continue;
+    }
+    if (!matchedTrackersById.has(matched.id)) {
+      matchedTrackersById.set(matched.id, matched);
+    }
+  }
+
+  const matchedTrackers = Array.from(matchedTrackersById.values());
+  const nonHashGenericTrackers = matchedTrackers.filter(
+    (tr) => tr.id !== 'hashed_email' && tr.id !== 'hashed_phone'
+  );
+  const commonIdTrackers = nonHashGenericTrackers.filter((tr) => tr.category === 'common_id');
+  const isMultiVendor = nonHashGenericTrackers.length >= 2 || thirdPartyTargetSites.size >= 2;
+  const isPhoneLike =
+    matchedTrackersById.has('hashed_phone') ||
+    (isHashShapedRecord(rec) && hasPhoneHashKeyHint(allKeys));
+  const isEmailLike =
+    matchedTrackersById.has('hashed_email') ||
+    (isHashShapedRecord(rec) && hasEmailHashKeyHint(allKeys));
+  const hasStrongVendorValueFormat =
+    /^GA\d\.\d\.\d+\.\d+$/i.test(rec.displayValue) ||
+    /^fb\.\d+\.\d+\.\d+$/i.test(rec.displayValue);
+  const matchedOcd = Boolean(effectiveOcdMatch);
+
+  // 1. Multi-vendor hashed phone / hashed email -> vendor-neutral Hashed Phone / Hashed Email
+  if (isMultiVendor && isPhoneLike && !isEmailLike) {
+    const hphTracker = getTrackerById('hashed_phone');
+    if (hphTracker) {
+      return {
+        tracker: hphTracker,
+        category: 'common_id',
+        matchedOpenCookieDb: matchedOcd,
+      };
+    }
+  }
+
+  if (isMultiVendor && isEmailLike) {
+    const hemTracker = getTrackerById('hashed_email');
+    if (hemTracker) {
+      return {
+        tracker: hemTracker,
+        category: 'common_id',
+        matchedOpenCookieDb: matchedOcd,
+      };
+    }
+  }
+
+  // 2. Multi-vendor non-email ID (e.g. cross-SSP cookie sync or customer UUID sent to multiple companies):
+  //    Keep single common_id framework (SharedID/ID5/UID2/LiveRamp) or strong vendor format (GA/fbp),
+  //    otherwise classify neutrally so one vendor (e.g. Meta or Google) does not hijack the whole ID.
+  if (isMultiVendor) {
+    if (commonIdTrackers.length === 1) {
+      return {
+        tracker: commonIdTrackers[0],
+        category: commonIdTrackers[0].category,
+        matchedOpenCookieDb: matchedOcd,
+      };
+    }
+    if (hasStrongVendorValueFormat && matchedTrackers.length >= 1) {
+      return {
+        tracker: matchedTrackers[0],
+        category: matchedTrackers[0].category,
+        matchedOpenCookieDb: matchedOcd,
+      };
+    }
     return {
-      tracker: bestMatch,
-      category: bestMatch.category,
-      matchedOpenCookieDb: Boolean(ocdMatch),
+      tracker: null,
+      category: 'unknown_shared',
+      matchedOpenCookieDb: matchedOcd,
+    };
+  }
+
+  if (matchedTrackers.length >= 1) {
+    return {
+      tracker: matchedTrackers[0],
+      category: matchedTrackers[0].category,
+      matchedOpenCookieDb: matchedOcd,
+    };
+  }
+
+  if (authSessionMatch) {
+    return {
+      tracker: authSessionMatch,
+      category: 'auth_session',
+      matchedOpenCookieDb: matchedOcd,
     };
   }
 
@@ -311,14 +538,14 @@ export function resolveEffectiveClassification(
     return {
       tracker: rec.tracker,
       category: rec.tracker.category,
-      matchedOpenCookieDb: Boolean(ocdMatch),
+      matchedOpenCookieDb: matchedOcd,
     };
   }
 
   return {
     tracker: null,
     category: rec.category,
-    matchedOpenCookieDb: Boolean(ocdMatch),
+    matchedOpenCookieDb: matchedOcd,
   };
 }
 
@@ -336,6 +563,23 @@ interface EnrichedRecord {
   tracker: TrackerInfo | null;
   category: TrackerCategory;
   matchedSites: SiteObservationSummary[];
+  emailHashMatches?: EmailHashMatch[];
+}
+
+function mergeEmailHashMatches(lists: Array<EmailHashMatch[] | undefined>): EmailHashMatch[] | undefined {
+  const merged: EmailHashMatch[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const m of list) {
+      const key = `${m.sourceEmail}:${m.algorithm}:${m.encoding}:${m.normalization}:${m.saltMode ?? ''}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(m);
+      }
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
 }
 
 export function buildGraphData(state: StoreState, filter: GraphFilter): GraphData {
@@ -379,13 +623,91 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
   }
 
   const query = filter.searchQuery.trim().toLowerCase();
+  const explicitEmails = parseEmailQueries(filter.emailQuery ?? '', false);
+  const hasExplicitEmail = explicitEmails.length > 0;
+  const searchBoxEmails = !hasExplicitEmail
+    ? parseEmailQueries(filter.searchQuery ?? '', true)
+    : [];
+  const searchBoxIsEmail = searchBoxEmails.length > 0;
+  const activeEmailQueries = hasExplicitEmail ? explicitEmails : searchBoxEmails;
+  const activeEmailOptions = filter.emailHashOptions ?? DEFAULT_EMAIL_HASH_OPTIONS;
+  const activeEmailDigests =
+    activeEmailQueries.length > 0
+      ? computeMultiEmailHashes(activeEmailQueries, activeEmailOptions)
+      : [];
+
+  let emailSearch: EmailSearchSummary | undefined;
+  const emailMatchesById: Record<string, EmailHashMatch[]> = {};
+  if (activeEmailQueries.length > 0 && activeEmailDigests.length > 0) {
+    const matcher = createEmailHashMatcher(activeEmailDigests);
+    let matchedTotalIds = 0;
+    let matchedSharedIds = 0;
+    let matchedSingleSiteIds = 0;
+    const perEmailMap = new Map<string, EmailPerAddressSummary>();
+    for (const em of activeEmailQueries) {
+      perEmailMap.set(em, {
+        email: em,
+        kind: classifyIdentifierKind(em) ?? 'email',
+        matchedTotalIds: 0,
+        matchedSharedIds: 0,
+        matchedSingleSiteIds: 0,
+      });
+    }
+
+    // Run email hash matching across ALL enriched records (including auth_session)
+    // so hashed emails are never silently hidden if observed under a session/functional cookie key.
+    for (const { rec } of enrichedAll) {
+      const matches = matcher.matchRecord(rec);
+      if (matches.length > 0) {
+        emailMatchesById[rec.id] = matches;
+        const isShared = Object.keys(rec.sites).length >= 2;
+        matchedTotalIds += 1;
+        if (isShared) {
+          matchedSharedIds += 1;
+        } else {
+          matchedSingleSiteIds += 1;
+        }
+        const matchedSourceEmails = new Set(matches.map((m) => m.sourceEmail));
+        for (const em of matchedSourceEmails) {
+          const stat = perEmailMap.get(em);
+          if (!stat) continue;
+          stat.matchedTotalIds += 1;
+          if (isShared) stat.matchedSharedIds += 1;
+          else stat.matchedSingleSiteIds += 1;
+        }
+      }
+    }
+    emailSearch = {
+      query: activeEmailQueries.join(', '),
+      queries: activeEmailQueries,
+      perEmail: Array.from(perEmailMap.values()),
+      source: hasExplicitEmail ? 'email_input' : 'search_box',
+      options: activeEmailOptions,
+      digests: activeEmailDigests,
+      matchedTotalIds,
+      matchedSharedIds,
+      matchedSingleSiteIds,
+      matchedById: emailMatchesById,
+    };
+  }
+
   const minSitesRequired = filter.onlyShared ? Math.max(2, filter.minSites) : 1;
   const allowedCategories = new Set(filter.categories);
   const allowedSourceGroups = new Set(filter.sourceGroups);
 
+  // When email search is active, also include auth_session records that matched the email hash
+  const candidatePool =
+    activeEmailQueries.length > 0 && filter.hideAuthSession
+      ? enrichedAll.filter(
+          (e) => e.category !== 'auth_session' || Boolean(emailMatchesById[e.rec.id]?.length)
+        )
+      : relevantIds;
+
   const filtered: EnrichedRecord[] = [];
-  for (const { rec, tracker, category } of relevantIds) {
-    if (!allowedCategories.has(category)) continue;
+  for (const { rec, tracker, category } of candidatePool) {
+    const recordEmailMatches = emailMatchesById[rec.id];
+    const isEmailMatched = Boolean(recordEmailMatches && recordEmailMatches.length > 0);
+    if (!allowedCategories.has(category) && !isEmailMatched) continue;
 
     const siteEntries = Object.values(rec.sites);
     const matchedSites = siteEntries.filter((s) =>
@@ -393,22 +715,61 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
     );
     if (matchedSites.length < minSitesRequired) continue;
 
+    // Dedicated email hash search strictly filters to records matching the computed email hashes
+    if (hasExplicitEmail && !isEmailMatched) {
+      continue;
+    }
+
+    // If a record cryptographically matches the searched email AND is sent to multiple distinct
+    // external domains, classify it as vendor-neutral Hashed Email (HEM) so it is not misattributed
+    // to a single vendor (e.g. Meta Pixel).
+    let effectiveTracker = tracker;
+    let effectiveCategory = category;
+    if (isEmailMatched) {
+      const distinct3pTargets = new Set<string>();
+      for (const s of matchedSites) {
+        for (const td of s.targetDomains) {
+          const tdSite = extractSiteDomain(td);
+          if (tdSite && tdSite !== s.siteDomain) {
+            distinct3pTargets.add(tdSite);
+          }
+        }
+      }
+      if (distinct3pTargets.size >= 2) {
+        const matchedPhoneOnly = recordEmailMatches.every((m) => m.kind === 'phone');
+        const neutralTracker = getTrackerById(matchedPhoneOnly ? 'hashed_phone' : 'hashed_email');
+        if (neutralTracker) {
+          effectiveTracker = neutralTracker;
+          effectiveCategory = 'common_id';
+        }
+      }
+    }
+
     if (query) {
       const haystacks = [
         rec.id,
         rec.displayValue,
-        tracker?.name ?? '',
-        tracker?.vendor ?? '',
+        effectiveTracker?.name ?? '',
+        effectiveTracker?.vendor ?? '',
+        ...rec.observations.map((o) => o.rawValue),
         ...matchedSites.map((s) => s.siteDomain),
         ...matchedSites.flatMap((s) => s.keyNames),
         ...matchedSites.flatMap((s) => s.targetDomains),
       ];
-      if (!haystacks.some((h) => h.toLowerCase().includes(query))) {
+      const textMatched = haystacks.some((h) => h.toLowerCase().includes(query));
+      const hashMatched = searchBoxIsEmail && isEmailMatched;
+      if (!textMatched && !hashMatched) {
         continue;
       }
     }
 
-    filtered.push({ rec, tracker, category, matchedSites });
+    filtered.push({
+      rec,
+      tracker: effectiveTracker,
+      category: effectiveCategory,
+      matchedSites,
+      emailHashMatches: recordEmailMatches,
+    });
   }
 
   filtered.sort((a, b) => {
@@ -455,12 +816,16 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
       );
       const allKeys = Array.from(new Set(item.matchedSites.flatMap((s) => s.keyNames)));
 
+      const uniqueTargetSites = new Set(
+        allTargets.map((td) => extractSiteDomain(td)).filter(Boolean)
+      );
+
       let groupKey: string;
       let label: string;
       if (item.tracker) {
         groupKey = `tracker:${item.tracker.id}`;
         label = item.tracker.name;
-      } else if (allTargets[0]) {
+      } else if (allTargets.length > 0 && uniqueTargetSites.size <= 1) {
         groupKey = `domain:${allTargets[0]}`;
         label = allTargets[0];
       } else {
@@ -553,6 +918,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
           sources: Array.from(allBucketSources),
           keyNames: headerKeys,
           targetDomains: Array.from(allBucketTargets),
+          emailHashMatches: mergeEmailHashMatches(bucket.items.map((it) => it.emailHashMatches)),
           color: bucketColor,
         });
 
@@ -592,6 +958,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
             sources: childSources,
             keyNames: childKeys,
             targetDomains: childTargets,
+            emailHashMatches: it.emailHashMatches,
             color: bucketColor,
           });
 
@@ -710,6 +1077,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
         sources: Array.from(allSources),
         keyNames: keyArr,
         targetDomains: Array.from(allTargets),
+        emailHashMatches: mergeEmailHashMatches(bucket.items.map((it) => it.emailHashMatches)),
         color: bucketColor,
       });
 
@@ -735,7 +1103,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
     // Detailed 1-node-per-ID mode
     const limited = filtered.slice(0, filter.maxIdNodes);
 
-    for (const { rec, tracker, category, matchedSites } of limited) {
+    for (const { rec, tracker, category, matchedSites, emailHashMatches } of limited) {
       const isShared = matchedSites.length >= 2;
       const allSources = Array.from(new Set(matchedSites.flatMap((s) => s.sources)));
       const allKeys = Array.from(new Set(matchedSites.flatMap((s) => s.keyNames)));
@@ -767,6 +1135,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
         sources: allSources,
         keyNames: allKeys,
         targetDomains: allTargets,
+        emailHashMatches,
         color: tracker?.color ?? CATEGORY_META[category].color,
       });
 
@@ -793,7 +1162,7 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
     }
   }
 
-  if (!filter.onlyShared && !query && visibleSiteDomains.size === 0) {
+  if (!filter.onlyShared && !query && !hasExplicitEmail && visibleSiteDomains.size === 0) {
     for (const s of allSites) {
       visibleSiteDomains.add(s.domain);
     }
@@ -818,8 +1187,202 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
       };
     });
 
+  // Build destination (target) domain nodes & ID -> Target links when enabled
+  const targetNodes: GraphTargetNode[] = [];
+  if (filter.showTargetDomains) {
+    const targetAggMap = new Map<
+      string,
+      {
+        sites: Set<string>;
+        trackingIds: Set<string>;
+        sources: Set<ObservationSource>;
+        totalObservations: number;
+        isThirdParty: boolean;
+      }
+    >();
+
+    // Map each visible non-header ID node to its per-target-domain link aggregation
+    const idTargetLinksMap = new Map<
+      string,
+      Map<
+        string,
+        {
+          sources: Set<ObservationSource>;
+          keyNames: Set<string>;
+          sites: Set<string>;
+          count: number;
+          isShared: boolean;
+          trackingId: string;
+        }
+      >
+    >();
+
+    const activeIdNodes = idNodes.filter((n) => !n.isGroupHeader);
+    for (const idNode of activeIdNodes) {
+      const perTarget = new Map<
+        string,
+        {
+          sources: Set<ObservationSource>;
+          keyNames: Set<string>;
+          sites: Set<string>;
+          count: number;
+          isShared: boolean;
+          trackingId: string;
+        }
+      >();
+
+      for (const memberId of idNode.memberTrackingIds) {
+        const rec = state.trackingIds[memberId];
+        if (!rec) continue;
+
+        const memberHasObs = rec.observations.length > 0;
+        if (memberHasObs) {
+          for (const obs of rec.observations) {
+            if (!obs.targetDomain) continue;
+            if (!allowedSourceGroups.has(sourceToGroup(obs.source))) continue;
+            if (!visibleSiteDomains.has(obs.siteDomain)) continue;
+
+            const td = obs.targetDomain.toLowerCase();
+            let linkAgg = perTarget.get(td);
+            if (!linkAgg) {
+              linkAgg = {
+                sources: new Set(),
+                keyNames: new Set(),
+                sites: new Set(),
+                count: 0,
+                isShared: idNode.isShared,
+                trackingId: idNode.trackingId,
+              };
+              perTarget.set(td, linkAgg);
+            }
+            linkAgg.sources.add(obs.source);
+            if (obs.keyName) linkAgg.keyNames.add(obs.keyName);
+            linkAgg.sites.add(obs.siteDomain);
+            linkAgg.count += obs.count;
+
+            let tAgg = targetAggMap.get(td);
+            if (!tAgg) {
+              tAgg = {
+                sites: new Set(),
+                trackingIds: new Set(),
+                sources: new Set(),
+                totalObservations: 0,
+                isThirdParty: false,
+              };
+              targetAggMap.set(td, tAgg);
+            }
+            tAgg.sites.add(obs.siteDomain);
+            tAgg.trackingIds.add(memberId);
+            tAgg.sources.add(obs.source);
+            tAgg.totalObservations += obs.count;
+            if (extractSiteDomain(td) !== obs.siteDomain) {
+              tAgg.isThirdParty = true;
+            }
+          }
+        } else {
+          // Fallback to site summaries if observations array is empty
+          for (const s of Object.values(rec.sites)) {
+            if (!visibleSiteDomains.has(s.siteDomain)) continue;
+            const filteredSources = s.sources.filter((src) =>
+              allowedSourceGroups.has(sourceToGroup(src))
+            );
+            if (filteredSources.length === 0) continue;
+            for (const rawTd of s.targetDomains) {
+              const td = rawTd.toLowerCase();
+              let linkAgg = perTarget.get(td);
+              if (!linkAgg) {
+                linkAgg = {
+                  sources: new Set(),
+                  keyNames: new Set(),
+                  sites: new Set(),
+                  count: 0,
+                  isShared: idNode.isShared,
+                  trackingId: idNode.trackingId,
+                };
+                perTarget.set(td, linkAgg);
+              }
+              for (const src of filteredSources) linkAgg.sources.add(src);
+              for (const k of s.keyNames) linkAgg.keyNames.add(k);
+              linkAgg.sites.add(s.siteDomain);
+              linkAgg.count += s.count;
+
+              let tAgg = targetAggMap.get(td);
+              if (!tAgg) {
+                tAgg = {
+                  sites: new Set(),
+                  trackingIds: new Set(),
+                  sources: new Set(),
+                  totalObservations: 0,
+                  isThirdParty: false,
+                };
+                targetAggMap.set(td, tAgg);
+              }
+              tAgg.sites.add(s.siteDomain);
+              tAgg.trackingIds.add(memberId);
+              for (const src of filteredSources) tAgg.sources.add(src);
+              tAgg.totalObservations += s.count;
+              if (extractSiteDomain(td) !== s.siteDomain) {
+                tAgg.isThirdParty = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (perTarget.size > 0) {
+        idTargetLinksMap.set(idNode.id, perTarget);
+      }
+    }
+
+    const sortedTargets = Array.from(targetAggMap.entries()).sort((a, b) => {
+      const tpDiff = Number(b[1].isThirdParty) - Number(a[1].isThirdParty);
+      if (tpDiff !== 0) return tpDiff;
+      const siteDiff = b[1].sites.size - a[1].sites.size;
+      if (siteDiff !== 0) return siteDiff;
+      const idDiff = b[1].trackingIds.size - a[1].trackingIds.size;
+      if (idDiff !== 0) return idDiff;
+      return a[0].localeCompare(b[0]);
+    });
+
+    for (const [domain, agg] of sortedTargets) {
+      targetNodes.push({
+        id: `target:${domain}`,
+        kind: 'target',
+        label: domain,
+        targetDomain: domain,
+        siteCount: agg.sites.size,
+        trackingIdCount: agg.trackingIds.size,
+        totalObservations: agg.totalObservations,
+        sources: Array.from(agg.sources),
+        isThirdParty: agg.isThirdParty,
+      });
+    }
+
+    for (const [idNodeId, perTarget] of idTargetLinksMap.entries()) {
+      for (const [td, agg] of perTarget.entries()) {
+        const srcArr = Array.from(agg.sources);
+        links.push({
+          id: `tlink:${idNodeId}->target:${td}`,
+          source: idNodeId,
+          target: `target:${td}`,
+          siteDomain: Array.from(agg.sites)[0] ?? '',
+          trackingId: agg.trackingId,
+          targetNodeId: `target:${td}`,
+          targetDomain: td,
+          sources: srcArr,
+          primarySourceGroup: pickPrimarySourceGroup(srcArr),
+          keyNames: Array.from(agg.keyNames),
+          targetDomains: [td],
+          count: agg.count,
+          isShared: agg.isShared,
+          isTargetLink: true,
+        });
+      }
+    }
+  }
+
   return {
-    nodes: [...siteNodes, ...idNodes],
+    nodes: [...siteNodes, ...idNodes, ...targetNodes],
     links,
     metrics: {
       totalSites: allSites.length,
@@ -827,10 +1390,12 @@ export function buildGraphData(state: StoreState, filter: GraphFilter): GraphDat
       sharedIds: sharedIdRecords.length,
       visibleSites: siteNodes.length,
       visibleIds: idNodes.length,
+      visibleTargets: targetNodes.length,
       visibleLinks: links.length,
       knownTrackers: knownTrackerSet.size,
       crossSitePairs: sitePairs.size,
     },
+    emailSearch,
   };
 }
 
@@ -1017,6 +1582,136 @@ export function createDemoState(): StoreState {
         confidence: 0.88,
       },
     })),
+
+    // Hashed Email (SHA-256 of demo@example.com) shared across 2 sites (Meta Advanced Matching + HEM)
+    ...[
+      {
+        site: 'shop-mall.example.com',
+        src: 'network_query' as const,
+        target: 'facebook.com',
+        key: 'ud[em]',
+        tracker: getTrackerById('hashed_email'),
+      },
+      {
+        site: 'news-portal.example.jp',
+        src: 'network_body' as const,
+        target: 'rlcdn.com',
+        key: 'sha256_email',
+        tracker: getTrackerById('hashed_email'),
+      },
+    ].map((x) => {
+      const demoSha256 = sha256Hex('demo@example.com');
+      return {
+        siteDomain: x.site,
+        pageUrl: `https://${x.site}/`,
+        candidate: {
+          normalizedId: demoSha256,
+          rawValue: demoSha256,
+          keyName: x.key,
+          source: x.src,
+          targetDomain: x.target,
+          tracker: x.tracker,
+          confidence: 0.96,
+        },
+      };
+    }),
+
+    // Criteo double hash SHA-256(MD5(demo@example.com)) shared across 2 sites
+    ...['shop-mall.example.com', 'recipe-blog.example.com'].map((site) => {
+      const criteoDoubleHash = sha256OfMd5Hex('demo@example.com');
+      return {
+        siteDomain: site,
+        pageUrl: `https://${site}/`,
+        candidate: {
+          normalizedId: criteoDoubleHash,
+          rawValue: criteoDoubleHash,
+          keyName: 'criteo_email',
+          source: 'network_query' as const,
+          targetDomain: 'gum.criteo.com',
+          tracker: getTrackerById('criteo'),
+          confidence: 0.95,
+        },
+      };
+    }),
+
+    // UID2-style Base64(SHA-256) of Gmail canonical alice.demo@gmail.com -> alicedemo@gmail.com
+    ...['news-portal.example.jp', 'travel-guide.example.jp'].map((site) => {
+      const uid2Base64 = bytesToBase64(sha256Bytes('alicedemo@gmail.com'));
+      return {
+        siteDomain: site,
+        pageUrl: `https://${site}/`,
+        candidate: {
+          normalizedId: uid2Base64,
+          rawValue: uid2Base64,
+          keyName: 'uid2_token',
+          source: 'network_body' as const,
+          targetDomain: 'uidapi.com',
+          tracker: getTrackerById('uid2'),
+          confidence: 0.95,
+        },
+      };
+    }),
+
+    // Single-site Hashed Email (MD5 of demo@example.com)
+    {
+      siteDomain: 'recipe-blog.example.com',
+      pageUrl: 'https://recipe-blog.example.com/curry',
+      candidate: {
+        normalizedId: md5Hex('demo@example.com'),
+        rawValue: md5Hex('demo@example.com'),
+        keyName: 'email_md5',
+        source: 'local_storage' as const,
+        targetDomain: 'recipe-blog.example.com',
+        tracker: getTrackerById('hashed_email'),
+        confidence: 0.94,
+      },
+    },
+
+    // Hashed Phone (E.164 SHA-256 of 090-1234-5678 -> +819012345678) shared across 2 sites
+    ...[
+      {
+        site: 'shop-mall.example.com',
+        src: 'network_query' as const,
+        target: 'googleadservices.com',
+        key: 'ph',
+      },
+      {
+        site: 'travel-guide.example.jp',
+        src: 'network_body' as const,
+        target: 'rlcdn.com',
+        key: 'sha256_phone_number',
+      },
+    ].map((x) => {
+      const phoneSha = sha256Hex('+819012345678');
+      return {
+        siteDomain: x.site,
+        pageUrl: `https://${x.site}/`,
+        candidate: {
+          normalizedId: phoneSha,
+          rawValue: phoneSha,
+          keyName: x.key,
+          source: x.src,
+          targetDomain: x.target,
+          tracker: getTrackerById('hashed_phone'),
+          confidence: 0.96,
+        },
+      };
+    }),
+
+    // Single-site Meta-style Hashed Phone (digits only without '+': 819012345678)
+    {
+      siteDomain: 'shop-mall.example.com',
+      pageUrl: 'https://shop-mall.example.com/cart',
+      candidate: {
+        normalizedId: sha256Hex('819012345678'),
+        rawValue: sha256Hex('819012345678'),
+        keyName: 'ud[ph]',
+        source: 'network_query' as const,
+        targetDomain: 'facebook.com',
+        tracker: getTrackerById('meta_pixel'),
+        confidence: 0.96,
+      },
+    },
 
     // Single-site GA4 client ID
     {

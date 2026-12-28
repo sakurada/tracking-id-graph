@@ -1,4 +1,5 @@
 import {
+  compactStateForStorage,
   createDemoState,
   createEmptyState,
   DEFAULT_DETECTION_CONFIG,
@@ -33,7 +34,18 @@ interface TabContext {
   favIconUrl?: string;
 }
 
+interface PendingWebRequest {
+  tabId: number;
+  initiator?: string;
+  requestUrl: string;
+  candidates: ExtractedCandidate[];
+  timestamp: number;
+}
+
 let state: StoreState = createEmptyState();
+let stateInitialized = false;
+const pendingWebRequests: PendingWebRequest[] = [];
+const MAX_PENDING_WEB_REQUESTS = 200;
 const tabMap = new Map<number, TabContext>();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let downloadPromise: Promise<void> | null = null;
@@ -83,6 +95,26 @@ async function initState(): Promise<void> {
     console.warn('[TrackingIDGraph] Failed to query initial tabs:', err);
   }
 
+  stateInitialized = true;
+
+  if (pendingWebRequests.length > 0 && state.recording) {
+    let replayed = false;
+    for (const item of pendingWebRequests.splice(0)) {
+      const siteCtx = resolveTabSite(item.tabId, item.initiator, item.requestUrl);
+      if (!siteCtx) continue;
+      for (const cand of item.candidates) {
+        if (ingestCandidate(state, siteCtx.siteDomain, siteCtx.pageUrl, cand, item.timestamp)) {
+          replayed = true;
+        }
+      }
+    }
+    if (replayed) {
+      schedulePersist();
+    }
+  } else {
+    pendingWebRequests.length = 0;
+  }
+
   updateActionBadge();
 }
 
@@ -108,19 +140,36 @@ function updateActionBadge(): void {
   }
 }
 
-function schedulePersist(): void {
-  if (persistTimer) return;
-  persistTimer = setTimeout(async () => {
-    persistTimer = null;
+async function persistStateSafe(): Promise<void> {
+  if (!stateInitialized) {
+    await stateReady;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await chrome.storage.local.set({ [STORAGE_KEY]: state });
       updateActionBadge();
       chrome.runtime
         .sendMessage({ type: 'STATE_UPDATED', updatedAt: state.updatedAt } satisfies RuntimeMessage)
         .catch(() => {});
+      return;
     } catch (err) {
+      const idCount = Object.keys(state.trackingIds).length;
+      if (attempt < 2 && idCount > 400) {
+        const target = Math.max(400, Math.floor(idCount * 0.7));
+        const removed = compactStateForStorage(state, target);
+        if (removed > 0) continue;
+      }
       console.warn('[TrackingIDGraph] Failed to persist state:', err);
+      return;
     }
+  }
+}
+
+function schedulePersist(): void {
+  if (!stateInitialized || persistTimer) return;
+  persistTimer = setTimeout(async () => {
+    persistTimer = null;
+    await persistStateSafe();
   }, 500);
 }
 
@@ -129,11 +178,7 @@ async function persistImmediately(): Promise<void> {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  await chrome.storage.local.set({ [STORAGE_KEY]: state });
-  updateActionBadge();
-  chrome.runtime
-    .sendMessage({ type: 'STATE_UPDATED', updatedAt: state.updatedAt } satisfies RuntimeMessage)
-    .catch(() => {});
+  await persistStateSafe();
 }
 
 async function downloadLatestOpenCookieDb(): Promise<void> {
@@ -263,13 +308,36 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabMap.delete(tabId);
 });
 
+function handleWebRequestCandidates(
+  tabId: number,
+  initiator: string | undefined,
+  requestUrl: string,
+  candidates: ExtractedCandidate[]
+): void {
+  if (!candidates.length) return;
+  if (!stateInitialized) {
+    if (pendingWebRequests.length < MAX_PENDING_WEB_REQUESTS) {
+      pendingWebRequests.push({
+        tabId,
+        initiator,
+        requestUrl,
+        candidates,
+        timestamp: Date.now(),
+      });
+    }
+    return;
+  }
+  if (!state.recording) return;
+  const siteCtx = resolveTabSite(tabId, initiator, requestUrl);
+  if (!siteCtx) return;
+  ingestAll(siteCtx.siteDomain, siteCtx.pageUrl, candidates);
+}
+
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (!state.recording || !isTrackableUrl(details.url)) return;
-    if (details.tabId < 0) return;
-
-    const siteCtx = resolveTabSite(details.tabId, details.initiator, details.url);
-    if (!siteCtx) return;
+    if (!isTrackableUrl(details.url)) return;
+    if (details.tabId < 0 && !isTrackableUrl(details.initiator)) return;
+    if (stateInitialized && !state.recording) return;
 
     const targetDomain = extractHostname(details.url);
     const cfg = state.detectionConfig;
@@ -277,7 +345,7 @@ chrome.webRequest.onBeforeRequest.addListener(
       ...extractFromUrl(details.url, cfg),
       ...extractFromRequestBody(details.requestBody, targetDomain, cfg),
     ];
-    ingestAll(siteCtx.siteDomain, siteCtx.pageUrl, candidates);
+    handleWebRequestCandidates(details.tabId, details.initiator, details.url, candidates);
   },
   { urls: ['http://*/*', 'https://*/*'] },
   ['requestBody']
@@ -285,11 +353,9 @@ chrome.webRequest.onBeforeRequest.addListener(
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
-    if (!state.recording || !isTrackableUrl(details.url) || !details.requestHeaders) return;
-    if (details.tabId < 0) return;
-
-    const siteCtx = resolveTabSite(details.tabId, details.initiator, details.url);
-    if (!siteCtx) return;
+    if (!isTrackableUrl(details.url) || !details.requestHeaders) return;
+    if (details.tabId < 0 && !isTrackableUrl(details.initiator)) return;
+    if (stateInitialized && !state.recording) return;
 
     const targetDomain = extractHostname(details.url);
     const candidates: ExtractedCandidate[] = [];
@@ -300,7 +366,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
         );
       }
     }
-    ingestAll(siteCtx.siteDomain, siteCtx.pageUrl, candidates);
+    handleWebRequestCandidates(details.tabId, details.initiator, details.url, candidates);
   },
   { urls: ['http://*/*', 'https://*/*'] },
   ['requestHeaders', 'extraHeaders']
@@ -308,11 +374,9 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (!state.recording || !isTrackableUrl(details.url) || !details.responseHeaders) return;
-    if (details.tabId < 0) return;
-
-    const siteCtx = resolveTabSite(details.tabId, details.initiator, details.url);
-    if (!siteCtx) return;
+    if (!isTrackableUrl(details.url) || !details.responseHeaders) return;
+    if (details.tabId < 0 && !isTrackableUrl(details.initiator)) return;
+    if (stateInitialized && !state.recording) return;
 
     const targetDomain = extractHostname(details.url);
     const candidates: ExtractedCandidate[] = [];
@@ -323,7 +387,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         );
       }
     }
-    ingestAll(siteCtx.siteDomain, siteCtx.pageUrl, candidates);
+    handleWebRequestCandidates(details.tabId, details.initiator, details.url, candidates);
   },
   { urls: ['http://*/*', 'https://*/*'] },
   ['responseHeaders', 'extraHeaders']
